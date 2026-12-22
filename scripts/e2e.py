@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import json, subprocess, sys, time, urllib.request, pathlib
 root=pathlib.Path(__file__).resolve().parent.parent
-bin=root/"target/debug/forgesimulator"
+bin=root/"target/debug/forgewhatif"
 fails=0
 def check(name,cond):
     global fails

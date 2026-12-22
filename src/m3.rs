@@ -33,10 +33,10 @@ impl Role {
 /// Source-side redaction (D2): molecule-new export envelope. Fixture client —
 /// in production molecule-new produces this; here it proves the contract.
 pub fn make_export(snapshot: &Value, source_instance: &str) -> Result<Value, String> {
-    if snapshot.get("schema").and_then(|x| x.as_str()) != Some(SCHEMA) {
+    if !matches!(snapshot.get("schema").and_then(|x| x.as_str()), Some(SCHEMA) | Some(LEGACY_SCHEMA)) {
         return Err(format!("export refused: schema must be {}", SCHEMA));
     }
-    let mut snap = snapshot.clone();
+    let mut snap = snapshot.clone(); snap.as_object_mut().unwrap().insert("schema".into(), Value::String(SCHEMA.into()));
     let mut total = 0usize;
     if let Some(devs) = snap.get_mut("devices").and_then(|x| x.as_array_mut()) {
         for d in devs {
@@ -235,7 +235,7 @@ impl Store {
 
 pub fn openapi_m3() -> Value {
     json!({"openapi": "3.0.0",
-      "info": {"title": "ForgeSimulator M4", "version": "0.4.0",
+      "info": {"title": "ForgeWhatIf M4", "version": "0.4.0",
                "description": "What-if prediction. No push route, no device session, serve makes no egress."},
       "paths": {
         "/health": {"get": {"summary": "health"}},
@@ -262,7 +262,7 @@ pub fn openapi_m3() -> Value {
 
 pub const GUI_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ForgeSimulator — Simulate (M4)</title><style>
+<title>ForgeWhatIf — Simulate (M4)</title><style>
 body{font-family:system-ui,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
 header{padding:12px 20px;background:#1e293b;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
 h1{font-size:18px;margin:0}.badge{background:#b45309;color:#fff;padding:2px 8px;border-radius:8px;font-size:12px}
@@ -278,7 +278,7 @@ pre{white-space:pre-wrap;font-size:12px;background:#0b1220;padding:10px;border-r
 [class*="Will-break"]{color:#f87171}.Warning{color:#fb923c}table{border-collapse:collapse;font-size:12px}
 td,th{border:1px solid #475569;padding:4px 8px}select,input{background:#0b1220;color:#e2e8f0;border:1px solid #475569;border-radius:6px;padding:6px}
 </style></head><body>
-<header><h1>ForgeSimulator</h1><span class="badge" id="sampleBadge">SAMPLE fixture</span>
+<header><h1>ForgeWhatIf</h1><span class="badge" id="sampleBadge">SAMPLE fixture</span>
 <nav><button id="tabSim" class="on" onclick="show('sim')">Simulate</button>
 <button id="tabEng" onclick="show('eng')">Engine</button></nav>
 <label>Role <select id="role"><option>viewer</option><option selected>operator</option><option>admin</option></select></label>

@@ -1,5 +1,5 @@
-use forgesimulator::*;
-use forgesimulator::m2::*;
+use forgewhatif::*;
+use forgewhatif::m2::*;
 use serde_json::{json, Value};
 fn dev(id:&str,vendor:&str,version:&str,cfg:&str,ifaces:&[&str])->Value{
     json!({"id":id,"vendor":vendor,"version":version,"collected_at":1766000000,"config":cfg,

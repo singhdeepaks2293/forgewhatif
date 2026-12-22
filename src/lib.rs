@@ -1,11 +1,11 @@
-//! ForgeSimulator M1: parser + model + baseline self-check.
+//! ForgeWhatIf M1: parser + model + baseline self-check.
 //! Plan v2.5 §10.2 M1 floor. Fixture EOS/IOS-XE only. No device session,
 //! no push surface, no Molecule contact. Unknown is never Safe.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ENGINE_VERSION: &str = "forgesimulator-m5/0.5.0";
+pub const ENGINE_VERSION: &str = "forgewhatif-m5/0.5.0";
 pub mod m2;
 pub mod m3;
 pub mod m4;
@@ -13,7 +13,9 @@ pub mod m5;
 pub mod sample;
 pub const IR_VERSION: &str = "ir/1";
 pub const PROFILE_VERSION: &str = "vendor-profile/2-m5";
-pub const SCHEMA: &str = "forgesimulator-snapshot/1";
+pub const SCHEMA: &str = "forgewhatif-snapshot/1";
+/// Pre-rename working-name schema, accepted on import and normalised to SCHEMA.
+pub const LEGACY_SCHEMA: &str = "forgesimulator-snapshot/1";
 pub const REDACTED: &str = "<redacted>";
 pub const MANY_MAC_THRESHOLD: usize = 8;
 pub const RECURSION_MAX_DEPTH: usize = 16;
@@ -414,10 +416,10 @@ fn cl(line:usize,text:&str,class:&str,reason:&str)->ClassifiedLine{ClassifiedLin
 // ---------- snapshot import (§4) ----------
 pub fn import_snapshot(v:&Value, strict:bool)->Result<Value,String>{
     let schema=v.get("schema").and_then(|x|x.as_str()).unwrap_or("");
-    if schema!=SCHEMA { return Err(format!("schema mismatch: expected {}, got '{}' (import refused)",SCHEMA,schema)); }
+    if schema!=SCHEMA && schema!=LEGACY_SCHEMA { return Err(format!("schema mismatch: expected {}, got '{}' (import refused)",SCHEMA,schema)); }
     let devices=v.get("devices").and_then(|x|x.as_array()).ok_or("missing devices[]")?;
     if devices.len()>MAX_DEVICES { return Err(format!("rejected: device count {} > max_devices {}",devices.len(),MAX_DEVICES)); }
-    let mut out=v.clone(); let mut reports=vec![];
+    let mut out=v.clone(); out.as_object_mut().unwrap().insert("schema".into(),Value::String(SCHEMA.into())); let mut reports=vec![];
     for dev in out.get_mut("devices").unwrap().as_array_mut().unwrap(){
         let id=dev.get("id").and_then(|x|x.as_str()).unwrap_or("unknown").to_string();
         let vendor=dev.get("vendor").and_then(|x|x.as_str()).unwrap_or("unknown").to_string();

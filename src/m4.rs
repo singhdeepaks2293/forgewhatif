@@ -1,4 +1,4 @@
-//! ForgeSimulator M4: protocol depth + report depth (plan v2.5 §10.2).
+//! ForgeWhatIf M4: protocol depth + report depth (plan v2.5 §10.2).
 //! Matrix M4 cells modelled with goldens; FHRP/MLAG/stack stay U (P0-13),
 //! FortiOS redistribution/stub/confed/aggregate stay U per matrix.
 //! No device session, no push surface. Unknown is never Safe.

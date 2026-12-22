@@ -180,7 +180,7 @@
       ],
       "vrf": "default"
     },
-    "schema": "forgesimulator-snapshot/1",
+    "schema": "forgewhatif-snapshot/1",
     "snapshot_id": "m2-sample",
     "topology_evidence": [
       {

@@ -1,4 +1,4 @@
-//! ForgeSimulator M5: oracle consistency harness + scale/work bounds.
+//! ForgeWhatIf M5: oracle consistency harness + scale/work bounds.
 //! Plan v2.5 §8.3/§9.1/§10.2. No real vendor control plane is contacted in
 //! this local build, so the claim is explicitly consistency-only: fixture
 //! agreement is fixture-tested / fixture-derived-unvalidated, never

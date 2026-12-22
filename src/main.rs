@@ -1,4 +1,4 @@
-use forgesimulator::*;
+use forgewhatif::*;
 use m3::{Role, Store};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -15,7 +15,7 @@ fn opt(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 fn db_path(args: &[String]) -> String {
-    opt(args, "--db").unwrap_or_else(|| "forgesimulator.db".into())
+    opt(args, "--db").unwrap_or_else(|| "forgewhatif.db".into())
 }
 fn role_of(args: &[String]) -> Role {
     opt(args, "--role").and_then(|s| Role::parse(&s)).unwrap_or(Role::Operator)
@@ -32,7 +32,7 @@ fn main() {
             match import_snapshot(&v, strict) {
                 Ok(r) => {
                     let id = r["snapshot"]["snapshot_id"].as_str().unwrap_or("snapshot").to_string();
-                    let dir = opt(&args, "--store").unwrap_or_else(|| "forgesimulator-store".into());
+                    let dir = opt(&args, "--store").unwrap_or_else(|| "forgewhatif-store".into());
                     std::fs::create_dir_all(&dir).ok();
                     std::fs::write(format!("{}/{}.json", dir, id),
                         serde_json::to_string_pretty(&r["snapshot"]).unwrap()).ok();
@@ -135,7 +135,7 @@ fn main() {
             serve(port, no_ui, &db_path(&args));
         }
         _ => {
-            eprintln!("ForgeSimulator M5 (local only, no push, no device session, serve egress: none)\nusage:\n  forgesimulator molecule-export <snapshot.json> [--instance name]\n  forgesimulator import-export <export-or-snapshot.json> [--db forgesimulator.db] [--role operator]\n  forgesimulator snapshots|history [--db path]\n  forgesimulator simulate <snapshot_id> --preset <name> --db path [--lab-scope]\n  forgesimulator report <run-id> --db path\n  forgesimulator compare <run-a> <run-b> --db path\n  forgesimulator import|check|simulate <snapshot.json> ... (stateless M1/M2)\n  forgesimulator profile\n  forgesimulator oracle [corpus.json]\n  forgesimulator scale [--devices 500] [--flows 5000] [--iterations 3]\n  forgesimulator serve [--no-ui] [--port 8645] [--db forgesimulator.db]");
+            eprintln!("ForgeWhatIf M5 (simulation only, no push, no device session, serve egress: none)\nusage:\n  forgewhatif molecule-export <snapshot.json> [--instance name]\n  forgewhatif import-export <export-or-snapshot.json> [--db forgewhatif.db] [--role operator]\n  forgewhatif snapshots|history [--db path]\n  forgewhatif simulate <snapshot_id> --preset <name> --db path [--lab-scope]\n  forgewhatif report <run-id> --db path\n  forgewhatif compare <run-a> <run-b> --db path\n  forgewhatif import|check|simulate <snapshot.json> ... (stateless M1/M2)\n  forgewhatif profile\n  forgewhatif oracle [corpus.json]\n  forgewhatif scale [--devices 500] [--flows 5000] [--iterations 3]\n  forgewhatif serve [--no-ui] [--port 8645] [--db forgewhatif.db]");
             std::process::exit(2);
         }
     }
@@ -146,7 +146,7 @@ fn serve(port: u16, no_ui: bool, db: &str) {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .unwrap_or_else(|e| { eprintln!("bind {}: {}", port, e); std::process::exit(1) });
     let store = Arc::new(Mutex::new(Store::open(db).unwrap_or_else(|e| die(e))));
-    println!("forgesimulator serve{} http://127.0.0.1:{} db={}", if no_ui { " --no-ui" } else { "" }, port, db);
+    println!("forgewhatif serve{} http://127.0.0.1:{} db={}", if no_ui { " --no-ui" } else { "" }, port, db);
     for stream in listener.incoming() {
         let Ok(mut s) = stream else { continue };
         let store = store.clone();

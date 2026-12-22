@@ -1,4 +1,4 @@
-//! ForgeSimulator M2: calculation, five presets, four vendors per matrix.
+//! ForgeWhatIf M2: calculation, five presets, four vendors per matrix.
 //! Plan v2.5 §10.2 M2 floor. No device session, no push surface.
 //! Predicted outcome is computed; verdict is evidence-gated (P0-24):
 //! documentation-derived decisive cells => Unknown, never Safe/Will-break,

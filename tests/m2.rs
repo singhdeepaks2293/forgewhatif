@@ -1,5 +1,5 @@
-use forgesimulator::*;
-use forgesimulator::m2::*;
+use forgewhatif::*;
+use forgewhatif::m2::*;
 use serde_json::{json, Value};
 fn fixture(name:&str)->Value{ serde_json::from_str(&std::fs::read_to_string(format!("fixtures/{}",name)).unwrap()).unwrap() }
 fn sim(preset:&str,lab:bool)->Value{

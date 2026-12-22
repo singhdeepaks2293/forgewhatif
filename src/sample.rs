@@ -1,6 +1,6 @@
 //! SAMPLE fixture snapshot (labelled SAMPLE in GUI), identical schema.
 pub const SAMPLE_JSON: &str = r#"{
- "schema": "forgesimulator-snapshot/1",
+ "schema": "forgewhatif-snapshot/1",
  "snapshot_id": "m2-sample",
  "export_timestamp": 1766000000,
  "exporter_version": "fixture/1",

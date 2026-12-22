@@ -1,6 +1,6 @@
-use forgesimulator::*;
-use forgesimulator::m2::simulate;
-use forgesimulator::m5::*;
+use forgewhatif::*;
+use forgewhatif::m2::simulate;
+use forgewhatif::m5::*;
 use serde_json::{json, Value};
 
 #[test]
