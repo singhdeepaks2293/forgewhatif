@@ -129,4 +129,40 @@ for mode,port in [([],18745),(["--no-ui"],18746)]:
         check(f"m4 serve {mode or 'ui'} openapi no push", oa["x-no-push-surface"] is True)
     finally:
         p.terminate(); p.wait(timeout=5)
+# --- M5: oracle consistency + scale/work bounds both modes ---
+r=run("oracle"); d=json.loads(r.stdout)
+check("m5 cli oracle consistency-only 7/7", r.returncode==0 and d["claim"]=="consistency-only" and d["cases_passed"]==7 and d["lab_verified"] is False)
+r=run("scale","--devices","501","--flows","10","--iterations","1"); d=json.loads(r.stdout)
+check("m5 cli scale 501 rejected", r.returncode!=0 and d["status"]=="rejected")
+r=run("scale","--devices","50","--flows","500","--iterations","2"); d=json.loads(r.stdout)
+check("m5 cli scale soak deterministic Unknown", d["status"]=="complete" and d["evaluated_flows"]==500 and d["verdict"]=="Unknown" and d["soak"]["deterministic"] is True)
+for mode,port in [([],18747),(["--no-ui"],18748)]:
+    db4=os.path.join(tempfile.mkdtemp(),"fs.db")
+    p=subprocess.Popen([str(bin),"serve","--port",str(port),"--db",db4,*mode],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    try:
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=1) as resp: break
+            except Exception: time.sleep(0.1)
+        def req5(method,path,body=None,role="operator"):
+            q=urllib.request.Request(f"http://127.0.0.1:{port}{path}",method=method,
+                data=json.dumps(body).encode() if body is not None else None,
+                headers={"Content-Type":"application/json","X-Forge-Role":role,"X-Forge-Actor":"e2e"})
+            try:
+                with urllib.request.urlopen(q,timeout=10) as resp: return resp.status,json.load(resp)
+            except urllib.error.HTTPError as e: return e.code,json.load(e)
+        code,d=req5("GET","/api/v1/oracle",role="viewer")
+        check(f"m5 serve {mode or 'ui'} oracle metadata consistency-only", code==200 and d["claim"]=="consistency-only" and d["cases"]==7)
+        code,d=req5("POST","/api/v1/oracle/run",{},role="viewer")
+        check(f"m5 serve {mode or 'ui'} viewer oracle run 403", code==403)
+        code,d=req5("POST","/api/v1/oracle/run",{})
+        check(f"m5 serve {mode or 'ui'} oracle run 7/7", code==200 and d["cases_passed"]==7 and d["lab_verified"] is False)
+        code,d=req5("POST","/api/v1/scale",{"devices":50,"flows":500,"iterations":2})
+        check(f"m5 serve {mode or 'ui'} scale soak", code==200 and d["evaluated_flows"]==500 and d["soak"]["deterministic"] is True)
+        code,d=req5("POST","/api/v1/scale",{"devices":501,"flows":10,"iterations":1})
+        check(f"m5 serve {mode or 'ui'} scale 501 rejected", code==400 and d["status"]=="rejected")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/openapi.json",timeout=2) as resp: oa=json.load(resp)
+        check(f"m5 serve {mode or 'ui'} openapi oracle+scale no push", "/api/v1/oracle/run" in oa["paths"] and "/api/v1/scale" in oa["paths"] and oa["x-no-push-surface"] is True)
+    finally:
+        p.terminate(); p.wait(timeout=5)
 print(f"E2E failures={fails}"); sys.exit(1 if fails else 0)

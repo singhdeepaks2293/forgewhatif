@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ENGINE_VERSION: &str = "forgesimulator-m4/0.4.0";
+pub const ENGINE_VERSION: &str = "forgesimulator-m5/0.5.0";
 pub mod m2;
 pub mod m3;
 pub mod m4;
+pub mod m5;
 pub mod sample;
 pub const IR_VERSION: &str = "ir/1";
-pub const PROFILE_VERSION: &str = "vendor-profile/2-m4";
+pub const PROFILE_VERSION: &str = "vendor-profile/2-m5";
 pub const SCHEMA: &str = "forgesimulator-snapshot/1";
 pub const REDACTED: &str = "<redacted>";
 pub const MANY_MAC_THRESHOLD: usize = 8;
@@ -547,14 +548,16 @@ pub fn topology(snapshot:&Value)->Vec<Value>{
     for e in &ev{ let k=format!("{}:{}",e.get("device").and_then(|x|x.as_str()).unwrap_or(""),canonical_iface(e.get("interface").and_then(|x|x.as_str()).unwrap_or("")));
         *per_port.entry(k).or_insert(0)+=1; }
     let mut seen=BTreeSet::new();
+    let evidence_keys:BTreeSet<(String,String,String)>=ev.iter().map(|e|(
+        e.get("device").and_then(|x|x.as_str()).unwrap_or("").to_string(),
+        canonical_iface(e.get("interface").and_then(|x|x.as_str()).unwrap_or("")),
+        e.get("neighbour_device").and_then(|x|x.as_str()).unwrap_or("").to_string())).collect();
     for e in &ev{
         let a=e.get("device").and_then(|x|x.as_str()).unwrap_or(""); let ai=canonical_iface(e.get("interface").and_then(|x|x.as_str()).unwrap_or(""));
         let b=e.get("neighbour_device").and_then(|x|x.as_str()).unwrap_or(""); let bi=canonical_iface(e.get("neighbour_interface").and_then(|x|x.as_str()).unwrap_or(""));
         let key=if format!("{}:{}",a,ai)<format!("{}:{}",b,bi){format!("{}:{}-{}:{}",a,ai,b,bi)}else{format!("{}:{}-{}:{}",b,bi,a,ai)};
         if !seen.insert(key.clone()){continue;}
-        let mutual=ev.iter().any(|o|o.get("device").and_then(|x|x.as_str())==Some(b)
-            &&canonical_iface(o.get("interface").and_then(|x|x.as_str()).unwrap_or(""))==bi
-            &&o.get("neighbour_device").and_then(|x|x.as_str())==Some(a));
+        let mutual=evidence_keys.contains(&(b.to_string(),bi.clone(),a.to_string()));
         let many=e.get("mac_count").and_then(|x|x.as_u64()).unwrap_or(0) as usize>MANY_MAC_THRESHOLD;
         let multi=per_port.get(&format!("{}:{}",a,ai)).cloned().unwrap_or(0)>1;
         let conflict=e.get("conflict").and_then(|x|x.as_bool()).unwrap_or(false);
@@ -671,4 +674,12 @@ pub fn determinism_key(snapshot:&Value,rrt:i64)->String{
     fnv_hash(&format!("{}|{}|{}|{}|{}|registries:known-inert1,assumption1,unknown1,normalization1,tolerance1,limits1,topology1",
         canonical_json(snapshot),rrt,ENGINE_VERSION,IR_VERSION,PROFILE_VERSION))
 }
-pub fn openapi()->Value{ m3::openapi_m3() }
+pub fn openapi()->Value{
+    let mut v=m3::openapi_m3();
+    if let Some(paths)=v.get_mut("paths").and_then(|x|x.as_object_mut()){
+        paths.insert("/api/v1/oracle".into(), json!({"get":{"summary":"M5 oracle corpus metadata; consistency-only, fixture-labelled"}}));
+        paths.insert("/api/v1/oracle/run".into(), json!({"post":{"summary":"Run fixture oracle corpus; operator+; no device session"}}));
+        paths.insert("/api/v1/scale".into(), json!({"post":{"summary":"Run deterministic fixture scale/soak within work bounds; operator+"}}));
+    }
+    v
+}

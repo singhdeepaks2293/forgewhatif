@@ -108,6 +108,22 @@ fn main() {
                 if out["status"] == "rejected" { std::process::exit(1); }
             }
         }
+        Some("oracle") => {
+            let corpus = args.get(2).map(|path| read_json(path)).unwrap_or_else(|| m5::oracle_corpus());
+            let out = m5::run_oracle_corpus(&corpus);
+            let mismatched = out["cases_mismatched"].as_u64().unwrap_or(0);
+            print(&out);
+            if mismatched > 0 { std::process::exit(1); }
+        }
+        Some("scale") => {
+            let devices: usize = opt(&args, "--devices").and_then(|x| x.parse().ok()).unwrap_or(500);
+            let flows: usize = opt(&args, "--flows").and_then(|x| x.parse().ok()).unwrap_or(5000);
+            let iterations: usize = opt(&args, "--iterations").and_then(|x| x.parse().ok()).unwrap_or(3);
+            let out = m5::run_scale(devices, flows, iterations);
+            let rejected = out["status"] == "rejected";
+            print(&out);
+            if rejected { std::process::exit(1); }
+        }
         Some("profile") => {
             print(&json!({"capability_matrix": capability_matrix(),
                 "profile_cells": profile_cells(), "known_inert_allowlist": known_inert_allowlist(),
@@ -119,7 +135,7 @@ fn main() {
             serve(port, no_ui, &db_path(&args));
         }
         _ => {
-            eprintln!("ForgeSimulator M3 (local only, no push, no device session, serve egress: none)\nusage:\n  forgesimulator molecule-export <snapshot.json> [--instance name]\n  forgesimulator import-export <export-or-snapshot.json> [--db forgesimulator.db] [--role operator]\n  forgesimulator snapshots|history [--db path]\n  forgesimulator simulate <snapshot_id> --preset <name> --db path [--lab-scope]\n  forgesimulator report <run-id> --db path\n  forgesimulator compare <run-a> <run-b> --db path\n  forgesimulator import|check|simulate <snapshot.json> ... (stateless M1/M2)\n  forgesimulator profile\n  forgesimulator serve [--no-ui] [--port 8645] [--db forgesimulator.db]");
+            eprintln!("ForgeSimulator M5 (local only, no push, no device session, serve egress: none)\nusage:\n  forgesimulator molecule-export <snapshot.json> [--instance name]\n  forgesimulator import-export <export-or-snapshot.json> [--db forgesimulator.db] [--role operator]\n  forgesimulator snapshots|history [--db path]\n  forgesimulator simulate <snapshot_id> --preset <name> --db path [--lab-scope]\n  forgesimulator report <run-id> --db path\n  forgesimulator compare <run-a> <run-b> --db path\n  forgesimulator import|check|simulate <snapshot.json> ... (stateless M1/M2)\n  forgesimulator profile\n  forgesimulator oracle [corpus.json]\n  forgesimulator scale [--devices 500] [--flows 5000] [--iterations 3]\n  forgesimulator serve [--no-ui] [--port 8645] [--db forgesimulator.db]");
             std::process::exit(2);
         }
     }
@@ -186,6 +202,38 @@ fn route(req: &str, no_ui: bool, store: &Arc<Mutex<Store>>) -> Resp {
         ("GET", "/api/v1/profile") => jresp("200 OK",
             json!({"capability_matrix": capability_matrix(), "profile_cells": profile_cells()})),
         ("GET", "/api/v1/sample") => ("200 OK", "application/json", sample::SAMPLE_JSON.to_string()),
+        ("GET", "/api/v1/oracle") => jresp("200 OK", json!({
+            "claim": "consistency-only", "lab_verified": false,
+            "corpus": m5::oracle_corpus().get("corpus"),
+            "cases": m5::oracle_corpus().get("cases").and_then(|x| x.as_array()).map(|a| a.len()),
+            "fidelity": m5::oracle_corpus().get("fidelity")})),
+        ("POST", "/api/v1/oracle/run") => {
+            if !role.can("simulate") { st.audit(&actor, role, "oracle", "fixture-corpus", "forbidden"); return forbidden("oracle"); }
+            let corpus = if body.trim().is_empty() { m5::oracle_corpus() }
+                else { match parse(&body) {
+                    Ok(v) if v.get("cases").and_then(|x| x.as_array()).map(|a| !a.is_empty()).unwrap_or(false) => v,
+                    Ok(_) => m5::oracle_corpus(),
+                    Err(e) => return jresp("400 Bad Request", json!({"error": e.to_string(), "status": "rejected"})) } };
+            let out = m5::run_oracle_corpus(&corpus);
+            st.audit(&actor, role, "oracle", "fixture-corpus",
+                     if out["cases_mismatched"].as_u64().unwrap_or(0) == 0 { "ok" } else { "mismatch" });
+            jresp("200 OK", out)
+        }
+        ("POST", "/api/v1/scale") => {
+            if !role.can("simulate") { st.audit(&actor, role, "scale", "fixture", "forbidden"); return forbidden("scale"); }
+            let v = if body.trim().is_empty() { json!({}) }
+                else { match parse(&body) { Ok(v) => v, Err(e) => return jresp("400 Bad Request", json!({"error": e.to_string(), "status": "rejected"})) } };
+            let devices = v.get("devices").and_then(|x| x.as_u64()).unwrap_or(500) as usize;
+            let flows = v.get("flows").and_then(|x| x.as_u64()).unwrap_or(5000) as usize;
+            let iterations = v.get("iterations").and_then(|x| x.as_u64()).unwrap_or(3) as usize;
+            if flows > 10000 || iterations > 10 {
+                return jresp("400 Bad Request", json!({"status": "rejected",
+                    "error": "scale request exceeds local test envelope flows<=10000 iterations<=10"}));
+            }
+            let out = m5::run_scale(devices, flows, iterations);
+            st.audit(&actor, role, "scale", "fixture", if out["status"] == "rejected" { "rejected" } else { "ok" });
+            jresp(if out["status"] == "rejected" { "400 Bad Request" } else { "200 OK" }, out)
+        }
         ("GET", "/api/v1/snapshots") => jresp("200 OK", st.list_snapshots()),
         ("POST", "/api/v1/snapshots") => {
             if !role.can("import") { st.audit(&actor, role, "import", "?", "forbidden"); return forbidden("import"); }

@@ -406,7 +406,7 @@ pub fn load_devices(snapshot:&Value)->BTreeMap<String,SimDevice>{
 pub fn oper_state(devs:&BTreeMap<String,SimDevice>,snapshot:&Value)->BTreeMap<String,BTreeMap<String,String>>{
     let links=topology(snapshot);
     let mut peer_down:BTreeSet<(String,String)>=BTreeSet::new();
-    for l in &links{
+    for l in links{
         let (a,ai,b,bi)=(l["a"].as_str().unwrap_or(""),l["a_interface"].as_str().unwrap_or(""),
                          l["b"].as_str().unwrap_or(""),l["b_interface"].as_str().unwrap_or(""));
         let admin=|dev:&str,iface:&str| devs.get(dev).and_then(|d|d.model.interfaces.get(iface)).map(|i|i.admin_up);
@@ -462,7 +462,7 @@ pub fn ospf_compute(devs:&BTreeMap<String,SimDevice>,snapshot:&Value,
     oper:&BTreeMap<String,BTreeMap<String,String>>,
     base_rib:&BTreeMap<String,Vec<RibEntry>>)->(Vec<Value>,BTreeMap<String,Vec<RibEntry>>){
     let links=topology(snapshot); let mut adj:Vec<(String,String,u32,String)>=vec![]; // a,b,cost,iface_a
-    for l in &links{
+    for l in links{
         let (a,ai,b,bi)=(l["a"].as_str().unwrap_or(""),l["a_interface"].as_str().unwrap_or(""),
                          l["b"].as_str().unwrap_or(""),l["b_interface"].as_str().unwrap_or(""));
         let (Some(da),Some(db))=(devs.get(a),devs.get(b)) else{continue};
@@ -828,7 +828,17 @@ pub fn acl_eval(entries:&[AclEntry],proto:&str,src:&str,dst:&str,dport:Option<u3
     }
     ("deny".into(),"implicit deny (no entry matched)".into())
 }
+pub fn ip_owner_index(devs:&BTreeMap<String,SimDevice>)->BTreeMap<String,String>{
+    let mut out=BTreeMap::new();
+    for (id,sd) in devs{ for i in sd.model.interfaces.values(){ for (ip,_,_) in &i.addresses{
+        out.entry(ip.clone()).or_insert_with(||id.clone()); } } }
+    out
+}
 pub fn walk_flow(devs:&BTreeMap<String,SimDevice>,comp:&Computed,snapshot:&Value,flow:&Value)->Value{
+    walk_flow_indexed(devs,comp,snapshot,flow,&topology(snapshot),&ip_owner_index(devs))
+}
+pub fn walk_flow_indexed(devs:&BTreeMap<String,SimDevice>,comp:&Computed,snapshot:&Value,flow:&Value,
+    links:&[Value],owners:&BTreeMap<String,String>)->Value{
     let src=flow.get("src_ip").and_then(|x|x.as_str()).unwrap_or("");
     let dst=flow.get("dst_ip").and_then(|x|x.as_str()).unwrap_or("");
     let proto=flow.get("proto").and_then(|x|x.as_str()).unwrap_or("tcp");
@@ -836,7 +846,7 @@ pub fn walk_flow(devs:&BTreeMap<String,SimDevice>,comp:&Computed,snapshot:&Value
     let mut chain:Vec<Value>=vec![]; let mut reasons:BTreeSet<String>=BTreeSet::new();
     // ingress device: explicit, else owner of src subnet gateway, else host attachment
     let mut cur:Option<String>=flow.get("src_device").and_then(|x|x.as_str()).map(|s|s.to_string())
-        .or_else(||owner_of_ip(devs,src));
+        .or_else(||owners.get(src).cloned());
     if cur.is_none(){
         for (id,sd) in devs{ for i in sd.model.interfaces.values(){ for (ip,len,_) in &i.addresses{
             if in_prefix(parse_ipv4(src).unwrap_or(0),(prefix_of(parse_ipv4(ip).unwrap_or(0),*len),*len)){
@@ -868,7 +878,6 @@ pub fn walk_flow(devs:&BTreeMap<String,SimDevice>,comp:&Computed,snapshot:&Value
                 if comp.oper[cur.as_ref().unwrap()].get(&s.name).map(|x|x!="up").unwrap_or(true){
                     return json!({"flow":flow,"result":"blocked","reasons":[],"chain":chain}); } } }
     }
-    let links=topology(snapshot);
     for hop in 0..16{
         let id=cur.clone().unwrap(); let sd=&devs[&id];
         if sd.model.dual_stack{ reasons.insert("ipv6-not-modelled".into()); }
@@ -912,7 +921,7 @@ pub fn walk_flow(devs:&BTreeMap<String,SimDevice>,comp:&Computed,snapshot:&Value
             return json!({"flow":flow,"result":"blocked","reasons":reasons.into_iter().collect::<Vec<_>>(),"chain":chain}); };
         chain.push(json!({"step":"route-lookup","device":id,"prefix":route.prefix,"source":route.source,
             "preference":route.preference,"next_hop":route.next_hop,"egress":route.egress,"detail":route.explanation}));
-        if route.source=="local"||owner_of_ip(devs,dst).as_deref()==Some(id.as_str()){
+        if route.source=="local"||owners.get(dst).map(|x|x.as_str())==Some(id.as_str()){
             chain.push(json!({"step":"delivered","device":id,"detail":"destination local/connected"}));
             let result=if reasons.is_empty(){"reachable"}else{"unknown"};
             return json!({"flow":flow,"result":result,"reasons":reasons.into_iter().collect::<Vec<_>>(),"chain":chain});
@@ -941,16 +950,16 @@ pub fn walk_flow(devs:&BTreeMap<String,SimDevice>,comp:&Computed,snapshot:&Value
             }
         }
         // next device: next-hop owner, else link peer of egress, else dst subnet owner if connected
-        let next=route.next_hop.as_ref().and_then(|nh|owner_of_ip(devs,nh))
+        let next=route.next_hop.as_ref().and_then(|nh|owners.get(nh).cloned())
             .or_else(||route.egress.as_ref().and_then(|eg|links.iter().find_map(|l|{
                 if l["a"].as_str()==Some(&id)&&l["a_interface"].as_str()==Some(eg.as_str()){ l["b"].as_str().map(|s|s.to_string()) }
                 else if l["b"].as_str()==Some(&id)&&l["b_interface"].as_str()==Some(eg.as_str()){ l["a"].as_str().map(|s|s.to_string()) }
                 else{None} })))
-            .or_else(||if route.source=="connected"{owner_of_ip(devs,dst)}else{None});
+            .or_else(||if route.source=="connected"{owners.get(dst).cloned()}else{None});
         match next{ Some(n) if n!=id=>{
             // link oper check: down link blocks forwarding (shutdown preset)
             let mut link_down=false;
-            for l in &links{
+            for l in links{
                 let (a,ai,b,bi)=(l["a"].as_str().unwrap_or(""),l["a_interface"].as_str().unwrap_or(""),
                                  l["b"].as_str().unwrap_or(""),l["b_interface"].as_str().unwrap_or(""));
                 if (a==id&&b==n)||(a==n&&b==id){
@@ -1162,6 +1171,14 @@ pub fn verdict_cache_key(snapshot:&Value,edits:&Value,profile_version:&str,evide
 pub fn cache_reusable(cached_key:&str,current_key:&str)->bool{ cached_key==current_key }
 // ---------- simulate ----------
 pub fn simulate(snapshot:&Value,request:&Value)->Value{
+    let device_count=snapshot.get("devices").and_then(|x|x.as_array()).map(|a|a.len()).unwrap_or(0);
+    if device_count>MAX_DEVICES{
+        return json!({"status":"rejected",
+            "error":format!("device count {} > max_devices {} (work bound; truncated topology is never simulated)",device_count,MAX_DEVICES),
+            "work_bounds":{"limits":{"max_devices":MAX_DEVICES,"max_flows":crate::m5::MAX_FLOWS,
+                "max_graph_nodes":crate::m5::MAX_GRAPH_NODES,"max_operations":crate::m5::MAX_OPERATIONS},
+                "input":{"devices":device_count},"truncated":false,"safe_from_truncated_work":false}});
+    }
     let lab_scope=request.get("lab_verified_scope").and_then(|x|x.as_bool()).unwrap_or(false);
     let edits:Vec<Value>=if let Some(p)=request.get("preset").and_then(|x|x.as_str()){
         match preset_edits(p){ Ok(e)=>e, Err(e)=>return json!({"status":"rejected","error":e}) }
@@ -1178,16 +1195,33 @@ pub fn simulate(snapshot:&Value,request:&Value)->Value{
                 "src_vlan":a.get("vlan"),"label":format!("{}->{}",a["id"].as_str().unwrap_or(""),b["id"].as_str().unwrap_or(""))}));
         } } }
         v }), json!({"generated":null,"origin":"declared/default host pairs"})) };
-    if flows.len()>5000{ return json!({"status":"rejected","error":"flow count > max_flows 5000 (work bound, no truncation)"}); }
+    // M5 work bounds (§9.1): canonical selection, complete-with-Not-evaluated
+    // on flow/node/operation overflow; no Safe from truncated relevant work.
+    let mut flows=flows;
+    let input_flows=flows.len();
+    let interface_count=snapshot.get("devices").and_then(|x|x.as_array())
+        .map(|ds|ds.iter().map(|d|d.get("interfaces").and_then(|x|x.as_array()).map(|a|a.len()).unwrap_or(0)).sum::<usize>())
+        .unwrap_or(0);
+    let link_count=snapshot.get("topology_evidence").and_then(|x|x.as_array()).map(|a|a.len()).unwrap_or(0);
+    let host_count=snapshot.get("hosts").and_then(|x|x.as_array()).map(|a|a.len()).unwrap_or(0);
+    let bound=crate::m5::evaluate_work_bounds(device_count,interface_count,link_count,host_count,input_flows);
+    let work_bounds=crate::m5::work_bounds_report(device_count,interface_count,link_count,host_count,input_flows,&bound);
+    if bound.truncated{
+        flows.sort_by_key(|f|format!("{}|{}",f.get("label").and_then(|x|x.as_str()).unwrap_or(""),canonical_json(f)));
+    }
+    flows.truncate(bound.evaluated_flows);
     let base_devs=load_devices(snapshot);
     let cone=change_cone(&base_devs,snapshot,&edits);
     let base=compute(&base_devs,snapshot,lab_scope);
-    let base_flows:Vec<Value>=flows.iter().map(|f|walk_flow(&base_devs,&base,snapshot,f)).collect();
+    let links=topology(snapshot);
+    let base_owners=ip_owner_index(&base_devs);
+    let base_flows:Vec<Value>=flows.iter().map(|f|walk_flow_indexed(&base_devs,&base,snapshot,f,&links,&base_owners)).collect();
     let mut after_devs=load_devices(snapshot);
     let notes=match apply_edits(&mut after_devs,&edits){
         Ok(n)=>n, Err(e)=>return json!({"status":"rejected","error":e,"note":"invalid structured edit refuses whole run (§5)"}) };
     let after=compute(&after_devs,snapshot,lab_scope);
-    let after_flows:Vec<Value>=flows.iter().map(|f|walk_flow(&after_devs,&after,snapshot,f)).collect();
+    let after_owners=ip_owner_index(&after_devs);
+    let after_flows:Vec<Value>=flows.iter().map(|f|walk_flow_indexed(&after_devs,&after,snapshot,f,&links,&after_owners)).collect();
     // reasons preserved end-to-end (P1-32): collect, never collapse
     let mut reasons:BTreeSet<String>=BTreeSet::new();
     for r in base.reasons.iter().chain(after.reasons.iter()){ reasons.insert(r.clone()); }
@@ -1202,6 +1236,7 @@ pub fn simulate(snapshot:&Value,request:&Value)->Value{
     let mgmt=snapshot.get("management").cloned().unwrap_or(json!(null));
     let mgmt_unknown=mgmt.get("sources").and_then(|x|x.as_array()).map(|a|a.is_empty()).unwrap_or(true);
     if mgmt_unknown{ reasons.insert("missing-observation".into()); }
+    for r in &bound.reasons{ reasons.insert(r.clone()); }
     // blast radius lists (D5, no score)
     let mut devices_changed:Vec<String>=vec![];
     for id in devs_keys(&base_devs){
@@ -1246,7 +1281,7 @@ pub fn simulate(snapshot:&Value,request:&Value)->Value{
             let changed:Vec<Value>=if solo_ok{
                 let sc=compute(&solo,snapshot,lab_scope);
                 flows.iter().enumerate().filter_map(|(i,f)|{
-                    let r=walk_flow(&solo,&sc,snapshot,f);
+                    let r=walk_flow_indexed(&solo,&sc,snapshot,f,&links,&ip_owner_index(&solo));
                     if r["result"]!=base_flows[i]["result"]{
                         Some(json!({"flow_index":i,"before":base_flows[i]["result"],"solo_after":r["result"]}))
                     } else { None } }).collect()
@@ -1293,11 +1328,11 @@ pub fn simulate(snapshot:&Value,request:&Value)->Value{
         "bgp_decisions":after.bgp_decisions,
         "stp":stp_roots(&after_devs),"mst":protocol_depth["mst"].clone(),"lag":lag_state(&after_devs,&after),
         "protocol_depth":protocol_depth,"evidence_chain":evidence_chain,
-        "edit_attribution":attribution,"flow_generation":flow_generation,
+        "edit_attribution":attribution,"flow_generation":flow_generation,"work_bounds":work_bounds,
         "management":{"declared":!mgmt_unknown,"result":if mgmt_unknown{"unknown"}else{"evaluated"},
             "note":"absent management source => Unknown, never no-lockout (§6.9)"},
         "not_evaluated":"in-scope header space outside declared/cone-derived flows (D4); Safe requires scope_complete + lab scope",
-        "coverage_certificate":{"evaluated_flows":flows.len(),"scope_complete":request.get("scope_complete").unwrap_or(&json!(false))},
+        "coverage_certificate":{"evaluated_flows":flows.len(),"not_evaluated_flows":input_flows-flows.len(),"truncated":bound.truncated,"scope_complete":request.get("scope_complete").unwrap_or(&json!(false))},
         "evidence":{"lab_verified_scope":lab_scope,"weakest_provenance":if lab_scope{"lab-verified"}else{"documentation-derived"},
             "pairing":"E11: fixture-tested alone may not decide"},
         "cache_key":verdict_cache_key(snapshot,&json!(edits),PROFILE_VERSION,if lab_scope{"lab1"}else{"doc1"}),
