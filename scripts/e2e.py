@@ -46,4 +46,56 @@ for mode,port in [([],18741),(["--no-ui"],18742)]:
         check(f"serve {mode or 'ui'} root ui={not mode}",ui==(not mode))
     finally:
         p.terminate(); p.wait(timeout=5)
+# --- M3: export contract, SQLite history/compare, RBAC, GUI both modes ---
+import os, tempfile
+db=os.path.join(tempfile.mkdtemp(),"fs.db")
+r=run("molecule-export",str(root/"fixtures/m2-sample.json")); d=json.loads(r.stdout)
+check("m3 molecule-export contract+source redaction", d["contract"]=="molecule-new-snapshot-export/1" and d["redaction"]["at_source"] is True)
+r=run("import-export",str(root/"fixtures/molecule-export.json"),"--db",db); d=json.loads(r.stdout)
+check("m3 cli import-export sqlite", r.returncode==0 and d["snapshot_id"]=="m2-sample")
+r=run("import-export",str(root/"fixtures/molecule-export.json"),"--db",db,"--role","viewer")
+check("m3 cli viewer import forbidden", r.returncode!=0)
+r=run("simulate","m2-sample","--preset","shutdown-uplink","--db",db); d1=json.loads(r.stdout)
+check("m3 cli simulate stored Unknown-gated", d1["predicted_outcome"]=="Will-break" and d1["verdict"]=="Unknown" and d1["run_id"])
+r=run("simulate","m2-sample","--preset","shutdown-uplink","--db",db,"--lab-scope"); d2=json.loads(r.stdout)
+r=run("history","--db",db); hist=json.loads(r.stdout)
+check("m3 history 2 runs labelled", len(hist)==2 and all(h["evidence_revision"] for h in hist))
+r=run("compare",d1["run_id"],d2["run_id"],"--db",db); cmp=json.loads(r.stdout)
+check("m3 compare evidence-caused label", cmp["evidence_revision_differs"] and "evidence-caused" in cmp["verdict_difference_cause"])
+for mode,port in [([],18743), (["--no-ui"],18744)]:
+    db2=os.path.join(tempfile.mkdtemp(),"fs.db")
+    p=subprocess.Popen([str(bin),"serve","--port",str(port),"--db",db2,*mode],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    try:
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=1) as resp: break
+            except Exception: time.sleep(0.1)
+        def req(method,path,body=None,role="operator"):
+            q=urllib.request.Request(f"http://127.0.0.1:{port}{path}",method=method,
+                data=json.dumps(body).encode() if body is not None else None,
+                headers={"Content-Type":"application/json","X-Forge-Role":role,"X-Forge-Actor":"e2e"})
+            try:
+                with urllib.request.urlopen(q,timeout=2) as resp: return resp.status,json.load(resp)
+            except urllib.error.HTTPError as e: return e.code,json.load(e)
+        exp=json.loads((root/"fixtures/molecule-export.json").read_text())
+        code,d=req("POST","/api/v1/snapshots",exp,role="viewer")
+        check(f"m3 serve {mode or 'ui'} viewer import 403", code==403)
+        code,d=req("POST","/api/v1/snapshots",exp)
+        check(f"m3 serve {mode or 'ui'} import export 201", code==201 and d["snapshot_id"]=="m2-sample")
+        code,d=req("POST","/api/v1/simulations",{"snapshot_id":"m2-sample","preset":"shutdown-uplink"})
+        check(f"m3 serve {mode or 'ui'} simulate shutdown", code==201 and d["predicted_outcome"]=="Will-break" and d["verdict"]=="Unknown")
+        run_id=d["run_id"]
+        code,d=req("GET",f"/api/v1/simulations/{run_id}",role="viewer")
+        check(f"m3 serve {mode or 'ui'} viewer read report", code==200 and d["immutable"] is True)
+        code,d=req("DELETE","/api/v1/snapshots/m2-sample",role="operator")
+        check(f"m3 serve {mode or 'ui'} operator delete 403", code==403)
+        code,d=req("GET","/api/v1/audit",role="admin")
+        check(f"m3 serve {mode or 'ui'} audit admin", code==200 and len(d)>=3)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/",timeout=1) as resp: html=resp.read().decode()
+            gui=("Simulate" in html and "Engine" in html and "SAMPLE" in html)
+        except Exception: gui=False
+        check(f"m3 serve {mode or 'ui'} gui poc structure={not mode}", gui==(not mode))
+    finally:
+        p.terminate(); p.wait(timeout=5)
 print(f"E2E failures={fails}"); sys.exit(1 if fails else 0)

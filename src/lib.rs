@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ENGINE_VERSION: &str = "forgesimulator-m2/0.2.0";
+pub const ENGINE_VERSION: &str = "forgesimulator-m3/0.3.0";
 pub mod m2;
+pub mod m3;
+pub mod sample;
 pub const IR_VERSION: &str = "ir/1";
 pub const PROFILE_VERSION: &str = "vendor-profile/1-evidence1";
 pub const SCHEMA: &str = "forgesimulator-snapshot/1";
@@ -638,8 +640,4 @@ pub fn determinism_key(snapshot:&Value,rrt:i64)->String{
     fnv_hash(&format!("{}|{}|{}|{}|{}|registries:known-inert1,assumption1,unknown1,normalization1,tolerance1,limits1,topology1",
         canonical_json(snapshot),rrt,ENGINE_VERSION,IR_VERSION,PROFILE_VERSION))
 }
-pub fn openapi()->Value{ json!({"openapi":"3.0.0","info":{"title":"ForgeSimulator M2","version":"0.2.0"},
-  "paths":{"/health":{"get":{"summary":"health"}},"/api/v1/profile":{"get":{"summary":"capability matrix + evidence cells"}},
-  "/api/v1/check":{"post":{"summary":"baseline self-check snapshot JSON"}},
-  "/api/v1/import":{"post":{"summary":"import snapshot JSON, redacted storage report"}},"/api/v1/simulate":{"post":{"summary":"simulate edits/preset, evidence-gated verdict"}}},
-  "x-no-push-surface":true,"x-no-device-session":true}) }
+pub fn openapi()->Value{ m3::openapi_m3() }
