@@ -1,0 +1,133 @@
+{
+ "schema": "forgesimulator-snapshot/1",
+ "snapshot_id": "broken-missing-link",
+ "export_timestamp": 1766000000,
+ "exporter_version": "fixture/1",
+ "devices": [
+  {
+   "id": "leaf-1",
+   "vendor": "eos",
+   "version": "4.36",
+   "collected_at": 1766000000,
+   "config": "hostname leaf-1\nvlan 10\ninterface Ethernet1\n switchport mode trunk\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface Vlan10\n ip address 10.20.10.1 255.255.255.0\n no shutdown\ninterface Vlan20\n ip address 10.20.20.1 255.255.255.0\n no shutdown\nip route 10.30.0.0 255.255.255.0 10.20.10.254\n",
+   "interfaces": [
+    {
+     "name": "Et1",
+     "oper": "down"
+    },
+    {
+     "name": "Vlan10",
+     "oper": "up"
+    },
+    {
+     "name": "Vlan20",
+     "oper": "up"
+    }
+   ],
+   "neighbours": [],
+   "arp": [],
+   "mac": [],
+   "routes": [
+    {
+     "source": "connected",
+     "prefix": "10.20.10.0/24",
+     "table": "rib"
+    },
+    {
+     "source": "local",
+     "prefix": "10.20.10.1/32",
+     "table": "rib"
+    },
+    {
+     "source": "connected",
+     "prefix": "10.20.20.0/24",
+     "table": "rib"
+    },
+    {
+     "source": "local",
+     "prefix": "10.20.20.1/32",
+     "table": "rib"
+    },
+    {
+     "source": "static",
+     "prefix": "10.30.0.0/24",
+     "table": "rib"
+    }
+   ]
+  },
+  {
+   "id": "core-1",
+   "vendor": "ios-xe",
+   "version": "17.9",
+   "collected_at": 1766000000,
+   "config": "hostname core-1\ninterface GigabitEthernet0/1\n no switchport\n ip address 10.20.10.254 255.255.255.0\n no shutdown\ninterface GigabitEthernet0/2\n no switchport\n ip address 10.30.0.1 255.255.255.0\n no shutdown\nip route 10.20.20.0 255.255.255.0 10.20.10.1\n",
+   "interfaces": [
+    {
+     "name": "Gi0/1",
+     "oper": "up"
+    },
+    {
+     "name": "Gi0/2",
+     "oper": "up"
+    }
+   ],
+   "neighbours": [],
+   "arp": [],
+   "mac": [],
+   "routes": [
+    {
+     "source": "connected",
+     "prefix": "10.20.10.0/24",
+     "table": "rib"
+    },
+    {
+     "source": "local",
+     "prefix": "10.20.10.254/32",
+     "table": "rib"
+    },
+    {
+     "source": "connected",
+     "prefix": "10.30.0.0/24",
+     "table": "rib"
+    },
+    {
+     "source": "local",
+     "prefix": "10.30.0.1/32",
+     "table": "rib"
+    },
+    {
+     "source": "static",
+     "prefix": "10.20.20.0/24",
+     "table": "rib"
+    }
+   ]
+  }
+ ],
+ "topology_evidence": [
+  {
+   "device": "leaf-1",
+   "interface": "Ethernet1",
+   "neighbour_device": "core-1",
+   "neighbour_interface": "GigabitEthernet0/1",
+   "kind": "physical"
+  },
+  {
+   "device": "core-1",
+   "interface": "GigabitEthernet0/1",
+   "neighbour_device": "leaf-1",
+   "neighbour_interface": "Ethernet1",
+   "kind": "physical"
+  }
+ ],
+ "hosts": [
+  {
+   "id": "host-a",
+   "ip": "10.20.10.15",
+   "vlan": 10
+  },
+  {
+   "id": "app-server",
+   "ip": "10.30.0.25"
+  }
+ ]
+}
