@@ -98,4 +98,35 @@ for mode,port in [([],18743), (["--no-ui"],18744)]:
         check(f"m3 serve {mode or 'ui'} gui poc structure={not mode}", gui==(not mode))
     finally:
         p.terminate(); p.wait(timeout=5)
+
+# --- M4: protocol/report depth both modes ---
+r=run("check",str(root/"fixtures/m4-scale.json")); d=json.loads(r.stdout)
+check("m4 cli scale 26dev self-check gap-free Unknown-gated",
+      d["verdict"]=="Unknown" and not [g for g in d["gaps"] if g["taxonomy"] in ("model-gap","self-check-unavailable")])
+r=run("profile"); d=json.loads(r.stdout)
+check("m4 matrix redistribution M4 forti U",
+      any(x["feature"].startswith("Redistribution") and x["eos"]=="M4" and x["fortios"]=="U" for x in d["capability_matrix"]))
+reqf="/tmp/fs-m4-req.json"
+pathlib.Path(reqf).write_text(json.dumps({"edits":[],"generate_flows":True,"max_flows":4,"lab_verified_scope":True}))
+r=run("simulate",str(root/"fixtures/m2-sample.json"),reqf); d=json.loads(r.stdout)
+check("m4 cli flow generation bound + evidence chain",
+      len(d["flows_after"])==4 and d["flow_generation"]["truncated"] is True and "evidence_chain" in d and "protocol_depth" in d)
+for mode,port in [([],18745),(["--no-ui"],18746)]:
+    db3=os.path.join(tempfile.mkdtemp(),"fs.db")
+    p=subprocess.Popen([str(bin),"serve","--port",str(port),"--db",db3,*mode],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    try:
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=1) as resp: break
+            except Exception: time.sleep(0.1)
+        snap=json.loads((root/"fixtures/m4-scale.json").read_text())
+        body=json.dumps({"snapshot":snap,"edits":[],"flows":[]}).encode()
+        q=urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/simulate",data=body,headers={"Content-Type":"application/json"})
+        with urllib.request.urlopen(q,timeout=5) as resp: d=json.load(resp)
+        check(f"m4 serve {mode or 'ui'} scale simulate protocol_depth",
+              d["status"]=="complete" and "protocol_depth" in d and "edit_attribution" in d)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/openapi.json",timeout=2) as resp: oa=json.load(resp)
+        check(f"m4 serve {mode or 'ui'} openapi no push", oa["x-no-push-surface"] is True)
+    finally:
+        p.terminate(); p.wait(timeout=5)
 print(f"E2E failures={fails}"); sys.exit(1 if fails else 0)

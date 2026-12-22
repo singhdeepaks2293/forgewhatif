@@ -1,7 +1,7 @@
 # ForgeSimulator (working name, not search-clean — rename gate before public)
 What-if prediction over collected config/state. Real network never touched.
-**M3 local only**: Molecule export/import contract (fixture), GUI Simulate+Engine, SQLite history/compare, RBAC skeleton.
-Plan: `~/workspace/forgesimulator-plan-v2.5.md` §10.2 M3 floor. M1/M2 retained.
+**M4 local only**: protocol depth (redistribution, OSPF stub/NSSA/virtual-link/area-range, BGP aggregate/confed, MST, inheritance subset, NAT return) + report depth (evidence chain, multi-edit attribution, flow generation). M3 Molecule export/import/GUI retained.
+Plan: `~/workspace/forgesimulator-plan-v2.5.md` §10.2 M4 floor. M1-M3 retained. Exit/gaps: docs/M4.md.
 ## Run
 ```
 cargo test --offline
@@ -21,6 +21,6 @@ python3 scripts/e2e.py
   five presets, cone/blast-radius, evidence-gated verdict (predicted outcome separate).
 - Verdict Unknown without lab-verified scope: decisive cells documentation-derived
   (EOS weight contradictory), P0-24 blocks Safe/Will-break. Gap-free ≠ Safe.
-- Live Molecule tab/capture: owed (fixture contract only). NAT return/redistribution/MST: M4. Scale/oracle: M5.
+- Live Molecule tab/capture: owed (fixture contract only). FHRP/MLAG/stack U (P0-13). Scale/oracle: M5.
 - No push surface, no device session, no device credentials. Secrets field-redacted, never stored.
 - Determinism key uses FNV hash (labelled, non-cryptographic) in M1.

@@ -30,6 +30,16 @@ pub struct Overlay {
     pub policies:Vec<Value>,                               // forti policy rows
     pub unsupported:Vec<String>,                           // reason codes in cone
     pub route_maps:BTreeMap<String,u32>,                   // name -> set local-preference
+    // M4 protocol depth
+    pub redistribute:Vec<(String,String,u32)>,             // into, from, metric
+    pub ospf_area_types:BTreeMap<u32,String>,              // area -> stub|nssa|normal
+    pub ospf_area_ranges:Vec<(u32,String)>,                // area, summary prefix
+    pub ospf_virtual_links:Vec<(u32,String)>,              // transit area, neighbour router-id
+    pub bgp_aggregates:Vec<(String,bool,bool)>,           // prefix, summary-only, as-set
+    pub bgp_confed_as:Option<u32>, pub bgp_confed_peers:Vec<u32>,
+    pub nat_rules:Vec<Value>,                              // modelled NAT rules
+    pub mst_instances:BTreeMap<u32,Vec<u32>>, pub mst_region:Option<(String,u32)>,
+    pub mst_priority:BTreeMap<u32,u32>,
     #[serde(skip)] pub pending_rm:Vec<(String,String)>,
 }
 impl Overlay{ fn pending_rm_push(&mut self,ip:String,rm:String){ self.pending_rm.push((ip,rm)); } }
@@ -55,7 +65,9 @@ fn cl2(d:&mut DeviceModel,line:usize,text:&str,class:&str,reason:&str){
 pub fn parse_vendor_device(id:&str,vendor:&str,version:Option<String>,config:&str)->DeviceModel{
     let (redacted,redactions)=redact_config(config);
     let mut d=DeviceModel{id:id.into(),vendor:vendor.into(),version,redacted_config:redacted.clone(),redactions,..Default::default()};
-    if vendor=="junos" { parse_junos(&mut d,&redacted); } else { parse_fortios(&mut d,&redacted); }
+    if vendor=="junos" { let expanded=crate::m4::expand_apply_groups(&redacted);
+        if expanded!=redacted { d.redacted_config=expanded.clone(); }
+        parse_junos(&mut d,&expanded); } else { parse_fortios(&mut d,&redacted); }
     if d.hostname.is_empty(){ d.hostname=id.into(); }
     d
 }
@@ -64,7 +76,7 @@ fn parse_junos(d:&mut DeviceModel,cfg:&str){
         let t=raw.trim(); let line=i+1; if t.is_empty(){continue;}
         let p:Vec<&str>=t.split_whitespace().collect();
         let mut modelled:Option<&str>=None;
-        if t.contains("apply-groups"){ cl2(d,line,t,"unsupported","apply-groups U->M4 fail-closed"); continue; }
+        if t.contains("apply-groups"){ cl2(d,line,t,"unsupported","apply-groups unknown/wildcard group U fail-closed (M4 subset: named groups expanded)"); continue; }
         if p.len()>=4 && p[0]=="set" && p[1]=="system" && p[2]=="host-name" { d.hostname=p[3].into(); modelled=Some("hostname"); }
         else if p.len()>=6 && p[0]=="set" && p[1]=="interfaces" {
             let name=p[2];
@@ -105,7 +117,9 @@ fn parse_junos(d:&mut DeviceModel,cfg:&str){
                 if t.starts_with("set protocols ospf")||t.starts_with("set protocols bgp")
                     ||t.starts_with("set policy-options")||t.starts_with("set firewall")
                     ||t.starts_with("set protocols rstp")||t.starts_with("set protocols mstp")
-                    ||t.starts_with("set chassis aggregated-devices")||t.contains("802.3ad") {
+                    ||t.starts_with("set chassis aggregated-devices")||t.contains("802.3ad")
+                    ||t.starts_with("set routing-options aggregate")||t.starts_with("set routing-options confederation")
+                    ||t.starts_with("set security nat") {
                     cl2(d,line,t,"modelled","junos M2 overlay");
                 } else if t.contains("family inet6") { cl2(d,line,t,"unsupported","ipv6-not-modelled"); }
                 else { cl2(d,line,t,"unsupported","junos construct not modelled M2 fail-closed"); }
@@ -151,7 +165,7 @@ fn parse_fortios(d:&mut DeviceModel,cfg:&str){
             let known=["config system interface","config router static","config router ospf","config router bgp",
                 "config firewall policy","config firewall address","config system global","config system stp",
                 "config system zone","config router ospf area","config router ospf network","config router ospf interface",
-                "config router bgp neighbor","config router bgp network"];
+                "config router bgp neighbor","config router bgp network","config firewall ippool","config system ha"];
             if known.contains(&path.as_str()){ cl2(d,line,t,"modelled","fortios M2 overlay"); }
             else { cl2(d,line,t,"unsupported","fortios construct not modelled M2 fail-closed"); }
             continue;
@@ -172,6 +186,7 @@ pub fn parse_overlay(d:&DeviceModel)->Overlay{
         "fortios"=>parse_overlay_forti(cfg,&mut o),
         _=>{ o.unsupported.push("unsupported-config".into()); }
     }
+    crate::m4::extend_overlay(d,&mut o);
     o
 }
 fn acl_entry(toks:&[&str])->Option<AclEntry>{
@@ -444,7 +459,8 @@ fn connected_entries(id:&str,sd:&SimDevice,oper:&BTreeMap<String,String>)->Vec<R
 }
 /// OSPF adjacencies + SPF (Dijkstra). Returns (adjacencies, routes per device).
 pub fn ospf_compute(devs:&BTreeMap<String,SimDevice>,snapshot:&Value,
-    oper:&BTreeMap<String,BTreeMap<String,String>>)->(Vec<Value>,BTreeMap<String,Vec<RibEntry>>){
+    oper:&BTreeMap<String,BTreeMap<String,String>>,
+    base_rib:&BTreeMap<String,Vec<RibEntry>>)->(Vec<Value>,BTreeMap<String,Vec<RibEntry>>){
     let links=topology(snapshot); let mut adj:Vec<(String,String,u32,String)>=vec![]; // a,b,cost,iface_a
     for l in &links{
         let (a,ai,b,bi)=(l["a"].as_str().unwrap_or(""),l["a_interface"].as_str().unwrap_or(""),
@@ -452,11 +468,40 @@ pub fn ospf_compute(devs:&BTreeMap<String,SimDevice>,snapshot:&Value,
         let (Some(da),Some(db))=(devs.get(a),devs.get(b)) else{continue};
         let (Some(oa),Some(ob))=(da.overlay.ospf_ifaces.get(ai),db.overlay.ospf_ifaces.get(bi)) else{continue};
         if oa.0!=ob.0{continue;}
+        // M4: stub/NSSA area type must match on both sides or adjacency fails
+        let ta=da.overlay.ospf_area_types.get(&oa.0).cloned().unwrap_or("normal".into());
+        let tb=db.overlay.ospf_area_types.get(&ob.0).cloned().unwrap_or("normal".into());
+        if ta!=tb{ continue; }
         if oper.get(a).and_then(|m|m.get(ai)).map(|s|s!="up").unwrap_or(true){continue;}
         if oper.get(b).and_then(|m|m.get(bi)).map(|s|s!="up").unwrap_or(true){continue;}
         adj.push((a.into(),b.into(),oa.1,ai.into())); adj.push((b.into(),a.into(),ob.1,bi.into()));
     }
-    let adj_json:Vec<Value>=adj.iter().map(|(a,b,c,i)|json!({"protocol":"ospf","a":a,"b":b,"cost":c,"interface":i,"state":"up"})).collect();
+    // M4 virtual-link: both ends configured with each other's router-id and
+    // sharing a transit area with an existing adjacency path => backbone adjacency
+    let mut vlinks:Vec<Value>=vec![];
+    for (id,sd) in devs{ for (transit,rid) in &sd.overlay.ospf_virtual_links{
+        let peer=devs.iter().find(|(pid,psd)| pid!=&id &&
+            (psd.overlay.ospf_router_id.as_deref()==Some(rid.as_str())
+             || peer_ip(devs,pid).as_deref()==Some(rid.as_str())));
+        if let Some((pid,psd))=peer{
+            let reciprocal=psd.overlay.ospf_virtual_links.iter().any(|(t,r)| t==transit &&
+                (sd.overlay.ospf_router_id.as_deref()==Some(r.as_str())
+                 || peer_ip(devs,id).as_deref()==Some(r.as_str())));
+            let transit_ok=adj.iter().any(|(a,b,_,_)| a==id&&b==pid)
+                || (sd.overlay.ospf_ifaces.values().any(|(a,_)|a==transit)
+                    && psd.overlay.ospf_ifaces.values().any(|(a,_)|a==transit));
+            if reciprocal&&transit_ok{
+                if !adj.iter().any(|(a,b,_,i)|a==id&&b==pid&&i=="virtual-link"){
+                    adj.push((id.clone(),pid.clone(),1,"virtual-link".into()));
+                    adj.push((pid.clone(),id.clone(),1,"virtual-link".into()));
+                    vlinks.push(json!({"protocol":"ospf","a":id,"b":pid,"cost":1,
+                        "interface":"virtual-link","state":"up","transit_area":transit}));
+                }
+            }
+        }
+    } }
+    let mut adj_json:Vec<Value>=adj.iter().map(|(a,b,c,i)|json!({"protocol":"ospf","a":a,"b":b,"cost":c,"interface":i,"state":"up"})).collect();
+    adj_json.extend(vlinks);
     let mut routes:BTreeMap<String,Vec<RibEntry>>=BTreeMap::new();
     for src in devs.keys(){
         // Dijkstra
@@ -481,6 +526,73 @@ pub fn ospf_compute(devs:&BTreeMap<String,SimDevice>,snapshot:&Value,
                         metric:*cost,explanation:format!("OSPF SPF via {} cost {} (Dijkstra)",dst,cost)}); } }
         }
         routes.insert(src.clone(),v);
+    }
+    // M4 redistribution into OSPF: external routes from ASBRs, suppressed
+    // into stub areas, allowed into NSSA (type-7 simplified, labelled).
+    let ospf_reachable:BTreeSet<String>=adj.iter().flat_map(|(a,b,_,_)|[a.clone(),b.clone()]).collect();
+    for (asbr,sd) in devs{
+        for (into,from,metric) in &sd.overlay.redistribute{
+            if into!="ospf"{continue;}
+            let srcs:Vec<&RibEntry>=base_rib.get(asbr).map(|r|r.iter()
+                .filter(|e|&e.source==from).collect()).unwrap_or_default();
+            for e in srcs{
+                for dst in devs.keys(){
+                    if dst==asbr||!ospf_reachable.contains(dst){continue;}
+                    let dst_areas:BTreeSet<u32>=devs[dst].overlay.ospf_ifaces.values().map(|(a,_)|*a).collect();
+                    // pure stub router only: ABR with a normal area still receives externals there
+                    let has_normal=dst_areas.iter().any(|a|devs[dst].overlay.ospf_area_types.get(a).map(|t|t=="normal").unwrap_or(true));
+                    let in_stub=!has_normal&&dst_areas.iter().any(|a|devs[dst].overlay.ospf_area_types.get(a).map(|t|t=="stub").unwrap_or(false));
+                    let in_nssa=!has_normal&&dst_areas.iter().any(|a|devs[dst].overlay.ospf_area_types.get(a).map(|t|t=="nssa").unwrap_or(false));
+                    if in_stub&&!in_nssa{ continue; } // stub: no externals
+                    routes.get_mut(dst).unwrap().push(RibEntry{device:dst.clone(),prefix:e.prefix.clone(),
+                        source:"ospf".into(),preference:preference(&devs[dst].model.vendor,"ospf"),
+                        next_hop:peer_ip(devs,asbr),egress:None,metric:*metric,
+                        explanation:format!("OSPF external redistributed {} from {} metric {}{}",
+                            from,asbr,metric,if in_nssa{" (NSSA type-7 simplified)"}else{""})});
+                }
+            }
+        }
+    }
+    // M4 stub default: ABR (area 0 + stub area) injects default into stub devices
+    for (abr,sd) in devs{
+        let areas:BTreeSet<u32>=sd.overlay.ospf_ifaces.values().map(|(a,_)|*a).collect();
+        if !areas.contains(&0){continue;}
+        for (area,ty) in &sd.overlay.ospf_area_types{
+            if ty!="stub"&&ty!="nssa"{continue;}
+            for dst in devs.keys(){
+                if dst==abr{continue;}
+                let dst_areas:BTreeSet<u32>=devs[dst].overlay.ospf_ifaces.values().map(|(a,_)|*a).collect();
+                if dst_areas.contains(area)&&ospf_reachable.contains(dst){
+                    routes.get_mut(dst).unwrap().push(RibEntry{device:dst.clone(),prefix:"0.0.0.0/0".into(),
+                        source:"ospf".into(),preference:preference(&devs[dst].model.vendor,"ospf"),
+                        next_hop:peer_ip(devs,abr),egress:None,metric:1,
+                        explanation:format!("OSPF {} area {} default injected by ABR {}",ty,area,abr)});
+                }
+            }
+        }
+    }
+    // M4 area-range: ABR summary replaces covered component prefixes for
+    // devices outside the area (components inside area unchanged).
+    for (abr,sd) in devs{
+        for (area,summary) in &sd.overlay.ospf_area_ranges{
+            let Some(sp)=parse_prefix(summary) else{continue};
+            for dst in devs.keys(){
+                if dst==abr{continue;}
+                let dst_areas:BTreeSet<u32>=devs[dst].overlay.ospf_ifaces.values().map(|(a,_)|*a).collect();
+                if dst_areas.contains(area){continue;}
+                let v=routes.get_mut(dst).unwrap();
+                let covered=v.iter().any(|r|r.source=="ospf"&&parse_prefix(&r.prefix)
+                    .map(|p|p.1>sp.1&&in_prefix(p.0,sp)).unwrap_or(false));
+                if covered{
+                    v.retain(|r|!(r.source=="ospf"&&parse_prefix(&r.prefix)
+                        .map(|p|p.1>sp.1&&in_prefix(p.0,sp)).unwrap_or(false)));
+                    v.push(RibEntry{device:dst.clone(),prefix:summary.clone(),source:"ospf".into(),
+                        preference:preference(&devs[dst].model.vendor,"ospf"),
+                        next_hop:peer_ip(devs,abr),egress:None,metric:1,
+                        explanation:format!("OSPF area {} range summary via ABR {} (components suppressed)",area,abr)});
+                }
+            }
+        }
     }
     (adj_json,routes)
 }
@@ -565,6 +677,41 @@ pub fn bgp_compute(devs:&BTreeMap<String,SimDevice>,base_rib:&BTreeMap<String,Ve
             router_id:sd.overlay.bgp.router_id.clone().unwrap_or_else(||peer_ip(devs,id).unwrap_or_default()),
             currently_active:false});
     } }
+    // M4 aggregate origination: aggregate exists only if a component route
+    // is in the local RIB (connected/static/ospf/bgp); as-set recorded.
+    for (id,sd) in devs{ for (agg,summary_only,as_set) in &sd.overlay.bgp_aggregates{
+        let Some(ap)=parse_prefix(agg) else{continue};
+        let component=base_rib.get(id).map(|r|r.iter().any(|e|parse_prefix(&e.prefix)
+            .map(|p|p.1>ap.1&&in_prefix(p.0,ap)).unwrap_or(false))).unwrap_or(false)
+            || sd.overlay.bgp.networks.iter().any(|n|parse_prefix(n)
+                .map(|p|p.1>ap.1&&in_prefix(p.0,ap)).unwrap_or(false));
+        if !component{ continue; }
+        let w=match sd.model.vendor.as_str(){ "junos"=>0, _=>32768 };
+        paths.entry(id.clone()).or_default().entry(agg.clone()).or_default().push(BgpPath{
+            prefix:agg.clone(),peer:id.clone(),peer_as:sd.overlay.bgp.asn.unwrap_or(0),weight:w,
+            weight_origin:format!("aggregate locally-originated{}{}",
+                if *summary_only{" summary-only"}else{""},if *as_set{" as-set"}else{""}),
+            local_pref:100,locally_originated:true,as_path:vec![],med:0,peer_type:"local".into(),
+            igp_metric:0,router_id:sd.overlay.bgp.router_id.clone().unwrap_or_default(),
+            currently_active:false});
+    } }
+    // M4 redistribution into BGP: originate redistributed prefixes
+    for (id,sd) in devs{ for (into,from,_m) in &sd.overlay.redistribute{
+        if into!="bgp"{continue;}
+        if let Some(rib)=base_rib.get(id){ for e in rib.iter().filter(|e|&e.source==from){
+            if e.prefix=="0.0.0.0/0"{continue;}
+            let w=match sd.model.vendor.as_str(){ "junos"=>0, _=>32768 };
+            let slot=paths.entry(id.clone()).or_default().entry(e.prefix.clone()).or_default();
+            if !slot.iter().any(|p|p.locally_originated){
+                slot.push(BgpPath{prefix:e.prefix.clone(),peer:id.clone(),
+                    peer_as:sd.overlay.bgp.asn.unwrap_or(0),weight:w,
+                    weight_origin:format!("redistributed {} locally-originated",from),
+                    local_pref:100,locally_originated:true,as_path:vec![],med:0,peer_type:"local".into(),
+                    igp_metric:0,router_id:sd.overlay.bgp.router_id.clone().unwrap_or_default(),
+                    currently_active:false});
+            }
+        } }
+    } }
     let mut decisions=vec![];
     for _iter in 0..64{
         let mut changed=false;
@@ -582,16 +729,26 @@ pub fn bgp_compute(devs:&BTreeMap<String,SimDevice>,base_rib:&BTreeMap<String,Ve
             let (Some(sa),Some(sb))=(devs.get(a),devs.get(b)) else{continue};
             let nb=sa.overlay.bgp.neighbors.iter().find(|n|owner_of_ip(devs,&n.ip).as_deref()==Some(b.as_str()));
             let Some(nb)=nb else{continue};
-            let peer_type=if sa.overlay.bgp.asn==sb.overlay.bgp.asn{"ibgp"}else{"ebgp"};
+            // M4 confederation: peer in confed peers = confed-ebgp (local-pref
+            // preserved, sub-AS prepended, preference like iBGP)
+            let is_confed=nb.remote_as.map(|ra|sa.overlay.bgp_confed_peers.contains(&ra)).unwrap_or(false)
+                || sb.overlay.bgp_confed_peers.contains(&sa.overlay.bgp.asn.unwrap_or(0));
+            let peer_type=if sa.overlay.bgp.asn==sb.overlay.bgp.asn{"ibgp"}
+                else if is_confed{"confed"}else{"ebgp"};
             if let Some(m)=best.get(b){ for (pfx,w) in m{
                 if w.peer==*a{continue;} // loop prevention simplified
                 if peer_type=="ibgp" && w.peer_type=="ibgp" && !nb.route_reflector_client{continue;}
+                // M4 summary-only: suppress component advertisement from aggregator
+                if sb.overlay.bgp_aggregates.iter().any(|(agg,so,_)|*so&&agg!=pfx
+                    &&parse_prefix(agg).map(|ap|parse_prefix(pfx).map(|p|p.1>ap.1&&in_prefix(p.0,ap)).unwrap_or(false)).unwrap_or(false)){
+                    continue; }
                 let mut as_path=w.as_path.clone();
-                if peer_type=="ebgp"{ as_path.insert(0,sb.overlay.bgp.asn.unwrap_or(0)); }
+                if peer_type=="ebgp"||peer_type=="confed"{ as_path.insert(0,sb.overlay.bgp.asn.unwrap_or(0)); }
                 let weight=if sa.model.vendor=="ios-xe"{ nb.weight.unwrap_or(0) } else { 0 };
                 let cand=BgpPath{prefix:pfx.clone(),peer:b.clone(),peer_as:sb.overlay.bgp.asn.unwrap_or(0),
                     weight,weight_origin:if nb.weight.is_some(){"configured knob".into()}else{"received default 0".into()},
-                    local_pref:nb.local_pref.unwrap_or(100),locally_originated:false,as_path,med:w.med,
+                    local_pref:if peer_type=="confed"{nb.local_pref.unwrap_or(w.local_pref)}else{nb.local_pref.unwrap_or(100)},
+                    locally_originated:false,as_path,med:w.med,
                     peer_type:peer_type.into(),igp_metric:0,
                     router_id:sb.overlay.bgp.router_id.clone().unwrap_or_default(),currently_active:false};
                 let slot=paths.entry(a.clone()).or_default().entry(pfx.clone()).or_default();
@@ -607,7 +764,7 @@ pub fn bgp_compute(devs:&BTreeMap<String,SimDevice>,base_rib:&BTreeMap<String,Ve
         if let Some(m)=paths.get(id){ for (pfx,ps) in m{
             let (w,dec,_)=bgp_best_path(&sd.model.vendor,ps,lab_scope);
             if let Some(w)=w{ if !w.locally_originated{
-                let src=if w.peer_type=="ebgp"{"ebgp"}else{"ibgp"};
+                let src=if w.peer_type=="ebgp"{"ebgp"}else{"ibgp"}; // confed preference = ibgp
                 let nh=sd.overlay.bgp.neighbors.iter().find(|n|owner_of_ip(devs,&n.ip).as_deref()==Some(w.peer.as_str())).map(|n|n.ip.clone());
                 v.push(RibEntry{device:id.clone(),prefix:pfx.clone(),source:src.into(),
                     preference:preference(&sd.model.vendor,src),next_hop:nh,egress:None,metric:w.igp_metric,
@@ -650,7 +807,7 @@ pub fn compute(devs:&BTreeMap<String,SimDevice>,snapshot:&Value,lab_scope:bool)-
         }
         rib.insert(id.clone(),v);
     }
-    let (ospf_adj,ospf_routes)=ospf_compute(devs,snapshot,&oper);
+    let (ospf_adj,ospf_routes)=ospf_compute(devs,snapshot,&oper,&rib);
     for (id,rs) in ospf_routes{ rib.get_mut(&id).unwrap().extend(rs); }
     let (bgp_sessions,bgp_routes,decisions,reasons)=bgp_compute(devs,&rib,&oper,lab_scope);
     for (id,rs) in bgp_routes{ rib.get_mut(&id).unwrap().extend(rs); }
@@ -744,8 +901,9 @@ pub fn walk_flow(devs:&BTreeMap<String,SimDevice>,comp:&Computed,snapshot:&Value
                     if pol["utm"]==json!(true){ reasons.insert("unsupported-config".into()); }
                     if pol["action"].as_str()!=Some("accept"){
                         return json!({"flow":flow,"result":"blocked","reasons":reasons.into_iter().collect::<Vec<_>>(),"chain":chain}); }
-                    if pol["nat"]==json!(true){ reasons.insert("nat-return-not-modelled".into());
-                        chain.push(json!({"step":"nat","device":id,"detail":"NAT forward modelled; return walk M4 => Unknown"})); }
+                    if pol["nat"]==json!(true){
+                        if let Some(blocked)=nat_return(sd,comp,&id,src,pol["dstintf"].as_str(),&mut chain,&mut reasons,flow){
+                            return blocked; } }
                 } }
         }
         let rib=&comp.rib[&id];
@@ -759,8 +917,13 @@ pub fn walk_flow(devs:&BTreeMap<String,SimDevice>,comp:&Computed,snapshot:&Value
             let result=if reasons.is_empty(){"reachable"}else{"unknown"};
             return json!({"flow":flow,"result":result,"reasons":reasons.into_iter().collect::<Vec<_>>(),"chain":chain});
         }
+        // effective egress: explicit, else connected iface toward next-hop
+        let eff_egress:Option<String>=route.egress.clone().or_else(||route.next_hop.as_ref().and_then(|nh|
+            sd.model.interfaces.values().find(|i|i.addresses.iter().any(|(ip,len,_)|in_prefix(
+                parse_ipv4(nh).unwrap_or(0),(prefix_of(parse_ipv4(ip).unwrap_or(0),*len),*len))))
+                .map(|i|i.name.clone())));
         // egress ACL
-        if let Some(eg)=&route.egress{
+        if let Some(eg)=&eff_egress{
             for (iface,acl,dir) in &sd.overlay.acl_bindings{
                 if dir=="out"&&iface==eg{ if let Some(entries)=sd.overlay.acls.get(acl){
                     let (act,why)=acl_eval(entries,proto,src,dst,dport);
@@ -769,8 +932,8 @@ pub fn walk_flow(devs:&BTreeMap<String,SimDevice>,comp:&Computed,snapshot:&Value
                 } }
             }
             if sd.overlay.nat_outside.contains(eg)&&sd.overlay.nat_source{
-                reasons.insert("nat-return-not-modelled".into());
-                chain.push(json!({"step":"nat","device":id,"detail":"inside->outside NAT; return walk M4 => Unknown"}));
+                if let Some(blocked)=nat_return(sd,comp,&id,src,Some(eg),&mut chain,&mut reasons,flow){
+                    return blocked; }
             }
             if comp.oper[&id].get(eg).map(|s|s!="up").unwrap_or(true){
                 chain.push(json!({"step":"egress-down","device":id,"interface":eg}));
@@ -811,6 +974,42 @@ pub fn walk_flow(devs:&BTreeMap<String,SimDevice>,comp:&Computed,snapshot:&Value
     }
     json!({"flow":flow,"result":"unknown","reasons":["propagation-non-convergence"],"chain":chain})
 }
+
+/// M4 NAT return walk: translation created on forward path; reply must route
+/// back to inside source (stateful policy return for FortiOS). Returns
+/// Some(blocked-result) if return path absent; None if return modelled ok.
+/// Incomplete NAT config (no rule/pool/outside) stays Unknown, never Safe.
+fn nat_return(sd:&SimDevice,comp:&Computed,id:&str,src:&str,outside_iface:Option<&str>,
+    chain:&mut Vec<Value>,reasons:&mut BTreeSet<String>,flow:&Value)->Option<Value>{
+    if sd.overlay.nat_rules.is_empty() && !sd.overlay.nat_source{
+        reasons.insert("nat-return-not-modelled".into());
+        chain.push(json!({"step":"nat","device":id,"detail":"NAT present but rule incomplete: return Unknown"}));
+        return None;
+    }
+    let outside_ip=outside_iface.and_then(|eg|sd.model.interfaces.get(&canonical_iface(eg)))
+        .and_then(|f|f.addresses.first().map(|a|a.0.clone()))
+        .or_else(||sd.overlay.nat_rules.iter().find_map(|r|r["start"].as_str().map(|s|s.to_string())))
+        .or_else(||sd.overlay.nat_rules.iter().find_map(|r|r["global"].as_str().map(|s|s.to_string())));
+    chain.push(json!({"step":"nat-translation","device":id,
+        "detail":format!("inside {} -> outside {} (overload/stateful)",src,
+            outside_ip.clone().unwrap_or_else(||"pool".into())),
+        "rules":sd.overlay.nat_rules.len()}));
+    // return: route back to inside source must exist on NAT device
+    match select_rib(&comp.rib[id],src){
+        Some(r)=>{
+            chain.push(json!({"step":"nat-return","device":id,
+                "detail":format!("reply to {} via {} {} next-hop {:?}; stateful return permitted",src,r.prefix,r.source,r.next_hop)}));
+            None
+        }
+        None=>{
+            chain.push(json!({"step":"nat-return","device":id,
+                "detail":format!("no return route to inside {}; reply cannot return",src)}));
+            Some(json!({"flow":flow,"result":"blocked",
+                "reasons":reasons.iter().cloned().collect::<Vec<_>>(),"chain":chain.clone()}))
+        }
+    }
+}
+
 // ---------- edits / presets (§5) ----------
 pub fn preset_edits(name:&str)->Result<Vec<Value>,String>{
     Ok(match name{
@@ -929,7 +1128,7 @@ pub fn change_cone(devs:&BTreeMap<String,SimDevice>,snapshot:&Value,edits:&[Valu
 // ---------- STP / LAG / management ----------
 pub fn stp_roots(devs:&BTreeMap<String,SimDevice>)->Value{
     let mut per_vlan:BTreeMap<u32,Vec<(u32,String)>>=BTreeMap::new();
-    let mut reasons:BTreeSet<String>=BTreeSet::new();
+    let reasons:BTreeSet<String>=BTreeSet::new();
     for (id,sd) in devs{
         if sd.model.vendor=="fortios" && sd.overlay.unsupported.iter().any(|r|r=="unsupported-config"){
             // single-CIST presence flagged in overlay only when config system stp present
@@ -967,14 +1166,18 @@ pub fn simulate(snapshot:&Value,request:&Value)->Value{
     let edits:Vec<Value>=if let Some(p)=request.get("preset").and_then(|x|x.as_str()){
         match preset_edits(p){ Ok(e)=>e, Err(e)=>return json!({"status":"rejected","error":e}) }
     } else { request.get("edits").and_then(|x|x.as_array()).cloned().unwrap_or_default() };
-    let flows:Vec<Value>=request.get("flows").and_then(|x|x.as_array()).cloned().unwrap_or_else(||{
+    let (flows,flow_generation):(Vec<Value>,Value)=
+      if request.get("generate_flows").and_then(|x|x.as_bool()).unwrap_or(false){
+        crate::m4::generate_flows(snapshot,
+            request.get("max_flows").and_then(|x|x.as_u64()).unwrap_or(5000) as usize)
+      } else { (request.get("flows").and_then(|x|x.as_array()).cloned().unwrap_or_else(||{
         let hosts=snapshot.get("hosts").and_then(|x|x.as_array()).cloned().unwrap_or_default();
         let mut v=vec![];
         for a in &hosts{ for b in &hosts{ if a["id"]!=b["id"]{
             v.push(json!({"src_ip":a["ip"],"dst_ip":b["ip"],"proto":"tcp","dport":443,
                 "src_vlan":a.get("vlan"),"label":format!("{}->{}",a["id"].as_str().unwrap_or(""),b["id"].as_str().unwrap_or(""))}));
         } } }
-        v });
+        v }), json!({"generated":null,"origin":"declared/default host pairs"})) };
     if flows.len()>5000{ return json!({"status":"rejected","error":"flow count > max_flows 5000 (work bound, no truncation)"}); }
     let base_devs=load_devices(snapshot);
     let cone=change_cone(&base_devs,snapshot,&edits);
@@ -1030,6 +1233,41 @@ pub fn simulate(snapshot:&Value,request:&Value)->Value{
         else if !lab_scope{"Unknown"} // doc-derived decisive cells cannot earn Safe/Will-break
         else if !gate_reasons.is_empty(){"Unknown"}
         else{predicted};
+    // M4 MST region mismatch in cone => Unknown
+    let mst=crate::m4::mst_report(&after_devs,snapshot);
+    if let Some(rs)=mst["reasons"].as_array(){ for r in rs{ if let Some(x)=r.as_str(){
+        reasons.insert(x.into()); gate_reasons.insert(x.into()); } } }
+    // M4 multi-edit attribution: each edit alone vs base, plus joint
+    let mut attribution:Vec<Value>=vec![];
+    if edits.len()>1{
+        for (idx,e) in edits.iter().enumerate(){
+            let mut solo=load_devices(snapshot);
+            let solo_ok=apply_edits(&mut solo,std::slice::from_ref(e)).is_ok();
+            let changed:Vec<Value>=if solo_ok{
+                let sc=compute(&solo,snapshot,lab_scope);
+                flows.iter().enumerate().filter_map(|(i,f)|{
+                    let r=walk_flow(&solo,&sc,snapshot,f);
+                    if r["result"]!=base_flows[i]["result"]{
+                        Some(json!({"flow_index":i,"before":base_flows[i]["result"],"solo_after":r["result"]}))
+                    } else { None } }).collect()
+            } else { vec![] };
+            attribution.push(json!({"edit_index":idx,"edit":e,"solo_applies":solo_ok,
+                "flows_changed_alone":changed}));
+        }
+    }
+    let protocol_depth=json!({
+        "redistribution":after_devs.iter().map(|(id,sd)|json!({"device":id,"rules":sd.overlay.redistribute})).collect::<Vec<_>>(),
+        "ospf_areas":after_devs.iter().map(|(id,sd)|json!({"device":id,"area_types":sd.overlay.ospf_area_types,
+            "area_ranges":sd.overlay.ospf_area_ranges,"virtual_links":sd.overlay.ospf_virtual_links})).collect::<Vec<_>>(),
+        "bgp_aggregates":after_devs.iter().map(|(id,sd)|json!({"device":id,"aggregates":sd.overlay.bgp_aggregates,
+            "confed_as":sd.overlay.bgp_confed_as,"confed_peers":sd.overlay.bgp_confed_peers})).collect::<Vec<_>>(),
+        "nat":after_devs.iter().map(|(id,sd)|json!({"device":id,"rules":sd.overlay.nat_rules})).collect::<Vec<_>>(),
+        "mst":mst,
+        "redundancy":"FHRP/MLAG/vPC/stack U in V1 (P0-13): presence => unsupported-redundancy Unknown, never modelled",
+        "inheritance":"interface-range + Junos apply-groups (named) modelled M4; interface defaults/wildcard groups U"});
+    let verdict=if !mst["reasons"].as_array().map(|a|a.is_empty()).unwrap_or(true){"Unknown"}else{verdict};
+    let cone_set:BTreeSet<String>=cone.iter().cloned().collect();
+    let evidence_chain=crate::m4::evidence_chain(lab_scope,&gate_reasons,&cone_set);
     let rrt=request.get("run_reference_time").and_then(|x|x.as_i64())
         .unwrap_or_else(||snapshot.get("export_timestamp").and_then(|x|x.as_i64()).unwrap_or(0));
     json!({
@@ -1053,7 +1291,9 @@ pub fn simulate(snapshot:&Value,request:&Value)->Value{
         "rib_before":base.rib,"rib_after":after.rib,
         "adjacencies_before":base.adjacencies,"adjacencies_after":after.adjacencies,
         "bgp_decisions":after.bgp_decisions,
-        "stp":stp_roots(&after_devs),"lag":lag_state(&after_devs,&after),
+        "stp":stp_roots(&after_devs),"mst":protocol_depth["mst"].clone(),"lag":lag_state(&after_devs,&after),
+        "protocol_depth":protocol_depth,"evidence_chain":evidence_chain,
+        "edit_attribution":attribution,"flow_generation":flow_generation,
         "management":{"declared":!mgmt_unknown,"result":if mgmt_unknown{"unknown"}else{"evaluated"},
             "note":"absent management source => Unknown, never no-lockout (§6.9)"},
         "not_evaluated":"in-scope header space outside declared/cone-derived flows (D4); Safe requires scope_complete + lab scope",

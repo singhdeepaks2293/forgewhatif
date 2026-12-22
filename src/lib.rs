@@ -5,12 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ENGINE_VERSION: &str = "forgesimulator-m3/0.3.0";
+pub const ENGINE_VERSION: &str = "forgesimulator-m4/0.4.0";
 pub mod m2;
 pub mod m3;
+pub mod m4;
 pub mod sample;
 pub const IR_VERSION: &str = "ir/1";
-pub const PROFILE_VERSION: &str = "vendor-profile/1-evidence1";
+pub const PROFILE_VERSION: &str = "vendor-profile/2-m4";
 pub const SCHEMA: &str = "forgesimulator-snapshot/1";
 pub const REDACTED: &str = "<redacted>";
 pub const MANY_MAC_THRESHOLD: usize = 8;
@@ -133,19 +134,19 @@ pub fn capability_matrix() -> Vec<Value> {
     let rows:[(&str,[&str;4]);24]=[
     ("Interfaces/VLAN/trunk/SVI-IRB",["M1","M1","M2","M2 (zones)"]),
     ("Defaults/negation/round-trip",["M1","M1","M2","M2"]),
-    ("apply-groups / iface-range / defaults-construct",["U->M4","U->M4","U->M4","—"]),
+    ("apply-groups / iface-range / defaults-construct",["M4* (iface-range; defaults U)","M4* (iface-range; defaults U)","M4* (apply-groups subset)","—"]),
     ("Static/connected/local, recursion",["M1","M1","M2","M2"]),
-    ("Redistribution (modelled subset)",["U->M4","U->M4","U->M4","U"]),
+    ("Redistribution (modelled subset)",["M4","M4","M4","U"]),
     ("OSPF adjacency/SPF/propagation",["M2","M2","M2","M2"]),
-    ("OSPF stub/NSSA/virtual-link/area-range",["U->M4","U->M4","U->M4","U"]),
+    ("OSPF stub/NSSA/virtual-link/area-range",["M4","M4","M4","U"]),
     ("BGP session/best-path/propagation/RR",["M2","M2","M2","M2"]),
     ("BGP default/effective-weight step, no knob",["M2*","M2","— (absent)","M2*"]),
     ("BGP configured weight knobs",["U (present)","M2","— (absent)","U (present)"]),
-    ("BGP confederation/aggregate/as-set",["U->M4","U->M4","U->M4","U"]),
+    ("BGP confederation/aggregate/as-set",["M4","M4","M4","U"]),
     ("ACL walk incl. ingress",["M2","M2","M2 (filters)","M2 (policy)"]),
-    ("NAT order + return walk",["M2/M4","M2/M4","U->M4","M2/M4"]),
+    ("NAT order + return walk",["M4","M4","M4","M4"]),
     ("STP rapid-pvst/rstp pinned order",["M2","M2","M2","— (modes absent, documented)"]),
-    ("MST regions/instances",["U->M4","U->M4","U->M4","— (absent, documented)"]),
+    ("MST regions/instances",["M4","M4","M4","— (absent, documented)"]),
     ("FortiOS single-CIST STP / stpforward",["n/a","n/a","n/a","U (present)"]),
     ("LAG/LACP transition rules",["M2","M2","M2","M2"]),
     ("FHRP HSRP/VRRP/GLBP",["U","U","U","U"]),
@@ -268,18 +269,40 @@ pub fn parse_device(id:&str,vendor:&str,version:Option<String>,config:&str)->Dev
         d.classified.push(ClassifiedLine{line:0,text:format!("vendor {} parser not modelled",vendor),class:"unsupported".into(),reason:"vendor not in V1 matrix".into()});
         return d;
     }
-    let mut cur:Option<String>=None; let mut in_unsupported_block=false; let mut in_vlan_block:Option<u32>=None;
+    let mut cur:Vec<String>=vec![]; let mut in_unsupported_block=false; let mut in_vlan_block:Option<u32>=None;
     for (i,raw) in redacted.lines().enumerate(){
         let line_no=i+1; let t=raw.trim(); let low=t.to_lowercase();
         if t.is_empty()||t=="!" { continue; }
         let indented=raw.starts_with(' ')||raw.starts_with('\t');
         if !indented {
             in_unsupported_block=false; in_vlan_block=None;
-            if let Some(rest)=t.strip_prefix("hostname ") { d.hostname=rest.trim().into(); cur=None;
+            if let Some(rest)=t.strip_prefix("hostname ") { d.hostname=rest.trim().into(); cur.clear();
                 d.classified.push(cl(line_no,t,"modelled","hostname")); continue; }
-            if low.starts_with("interface range")||low.contains("interface defaults") {
-                in_unsupported_block=true; cur=None;
-                d.classified.push(cl(line_no,t,"unsupported","interface range/defaults construct fail-closed M1")); continue;
+            if low.contains("interface defaults") {
+                in_unsupported_block=true; cur.clear();
+                d.classified.push(cl(line_no,t,"unsupported","interface defaults construct U (M4* subset excludes defaults)")); continue;
+            }
+            if low.starts_with("interface range ") {
+                // M4 inheritance subset: Ethernet1-3 / Gi0/1-3 / comma list; subcommands apply to all members
+                let spec=t[16..].trim(); let mut members:Vec<String>=vec![];
+                for part in spec.split(','){ let part=part.trim();
+                    if let Some(dash)=part.rfind('-'){
+                        let (base,end)=(&part[..dash],&part[dash+1..]);
+                        let split=base.rfind(|c:char|c.is_ascii_digit()).map(|i|{
+                            let mut j=i; while j>0 && base.as_bytes()[j-1].is_ascii_digit(){j-=1;} j}).unwrap_or(base.len());
+                        if let (Ok(a),Ok(b))=(base[split..].parse::<u32>(),end.parse::<u32>()){
+                            if b>=a && b-a<=64{ for n in a..=b{ members.push(canonical_iface(&format!("{}{}",&base[..split],n))); } }
+                        }
+                    } else if !part.is_empty(){ members.push(canonical_iface(part)); }
+                }
+                if members.is_empty(){ in_unsupported_block=true; cur.clear();
+                    d.classified.push(cl(line_no,t,"unsupported","interface range unparseable: fail-closed")); continue; }
+                for name in &members{
+                    d.interfaces.entry(name.clone()).or_insert(Iface{name:name.clone(),aliases:vec![name.clone()],
+                        admin_up:true,admin_provenance:"defaulted".into(),mode:"routed".into(),access_vlan:None,
+                        trunk_allowed:None,native_vlan:1,addresses:vec![],mtu:None,vrf:"default".into(),ipv6:false,line_ref:line_no});
+                }
+                cur=members; d.classified.push(cl(line_no,t,"modelled","interface range expanded (M4 inheritance)")); continue;
             }
             if let Some(rest)=low.strip_prefix("interface ") {
                 let name=canonical_iface(t[10..].trim());
@@ -290,10 +313,10 @@ pub fn parse_device(id:&str,vendor:&str,version:Option<String>,config:&str)->Dev
                 d.interfaces.entry(name.clone()).or_insert(Iface{name:name.clone(),aliases:vec![t[10..].trim().into()],
                     admin_up:true,admin_provenance:"defaulted".into(),mode:mode.into(),access_vlan:vlan,
                     trunk_allowed:None,native_vlan:1,addresses:vec![],mtu:None,vrf:"default".into(),ipv6:false,line_ref:line_no});
-                cur=Some(name); d.classified.push(cl(line_no,t,"modelled","interface")); continue;
+                cur=vec![name]; d.classified.push(cl(line_no,t,"modelled","interface")); continue;
             }
             if let Some(rest)=low.strip_prefix("vlan ") {
-                if let Ok(v)=rest.trim().parse::<u32>(){ d.vlans.insert(v); in_vlan_block=Some(v); cur=None;
+                if let Ok(v)=rest.trim().parse::<u32>(){ d.vlans.insert(v); in_vlan_block=Some(v); cur.clear();
                     d.classified.push(cl(line_no,t,"modelled","vlan")); continue; }
             }
             if low.starts_with("ip route ")||low.starts_with("no ip route ") {
@@ -311,34 +334,41 @@ pub fn parse_device(id:&str,vendor:&str,version:Option<String>,config:&str)->Dev
                         let preference=p.get(idx+3).and_then(|x|x.parse::<u32>().ok()).unwrap_or(1);
                         if neg { d.statics.retain(|s|!(s.prefix==pref&&s.vrf==vrf)); }
                         else { d.statics.push(StaticRoute{vrf,prefix:pref,next_hop,egress,preference,provenance:"explicit".into(),line_ref:line_no}); }
-                        d.classified.push(cl(line_no,t,"modelled","static route")); cur=None; continue;
+                        d.classified.push(cl(line_no,t,"modelled","static route")); cur.clear(); continue;
                     }
                 }
-                d.classified.push(cl(line_no,t,"unparsed","static route malformed")); cur=None; continue;
+                d.classified.push(cl(line_no,t,"unparsed","static route malformed")); cur.clear(); continue;
             }
             if low.starts_with("username ") {
                 let p:Vec<&str>=t.split_whitespace().collect();
                 if p.len()>1{d.local_users.push(p[1].into());}
-                d.classified.push(cl(line_no,t,"modelled","local user existence (secret redacted)")); cur=None; continue;
+                d.classified.push(cl(line_no,t,"modelled","local user existence (secret redacted)")); cur.clear(); continue;
             }
-            if low=="ip routing"||low=="no ip routing" { d.classified.push(cl(line_no,t,"modelled","ip routing flag")); cur=None; continue; }
+            if low=="ip routing"||low=="no ip routing" { d.classified.push(cl(line_no,t,"modelled","ip routing flag")); cur.clear(); continue; }
+            if low.starts_with("mlag")||low.starts_with("vpc ")||low.contains("peer-link")||low.starts_with("stack")||low.starts_with("switch virtual") {
+                in_unsupported_block=true; cur.clear();
+                d.classified.push(cl(line_no,t,"unsupported","MLAG/vPC/stack U in V1 (P0-13): cone Unknown")); continue;
+            }
             if ["router ospf","router bgp","ip access-list","access-list","route-map","spanning-tree","ip nat"].iter().any(|k|low.starts_with(k)) {
-                in_unsupported_block=false; cur=None;
+                in_unsupported_block=false; cur.clear();
                 d.classified.push(cl(line_no,t,"modelled","M2 protocol/policy block (overlay parser)")); continue;
             }
             if UNSUPPORTED_TOP.iter().any(|k|low.starts_with(k)) || low.contains("apply-groups") {
-                in_unsupported_block=true; cur=None;
+                in_unsupported_block=true; cur.clear();
                 d.classified.push(cl(line_no,t,"unsupported","feature not modelled in M1 matrix / subtree fail-closed")); continue;
             }
-            cur=None; in_unsupported_block=true;
+            cur.clear(); in_unsupported_block=true;
             d.classified.push(cl(line_no,t,"unsupported","unrecognised top-level construct: fail-closed subtree"));
             continue;
         }
         // indented
         if in_unsupported_block { d.classified.push(cl(line_no,t,"unsupported","unsupported subtree")); continue; }
         if in_vlan_block.is_some() { d.classified.push(cl(line_no,t,"unsupported","vlan subcommand not modelled M1")); continue; }
-        let Some(cname)=cur.clone() else { d.classified.push(cl(line_no,t,"modelled","M2 overlay subcommand")); continue; };
-        let iface=d.interfaces.get_mut(&cname).unwrap();
+        if cur.is_empty() { d.classified.push(cl(line_no,t,"modelled","M2 overlay subcommand")); continue; }
+        // apply subcommand to every range member: loop by re-processing per member via closure-free repetition
+        let members=cur.clone();
+        for cname in &members {
+        let iface=d.interfaces.get_mut(cname).unwrap();
         let mut modelled:Option<&str>=None;
         if low=="shutdown"{iface.admin_up=false;iface.admin_provenance="explicit".into();modelled=Some("admin down");}
         else if low=="no shutdown"{iface.admin_up=true;iface.admin_provenance="explicit".into();modelled=Some("admin up (negation)");}
@@ -371,8 +401,9 @@ pub fn parse_device(id:&str,vendor:&str,version:Option<String>,config:&str)->Dev
             ||low.starts_with("spanning-tree ")||low.starts_with("ip nat ")||low.starts_with("standby ")||low.starts_with("vrrp ")
             {modelled=Some("M2 interface overlay (acl/ospf/lag/stp/nat/fhrp-classified)");}
         else if low.starts_with("ipv6"){iface.ipv6=true;d.dual_stack=true;modelled=None;}
-        match modelled { Some(r)=>d.classified.push(cl(line_no,t,"modelled",r)),
-            None=>d.classified.push(cl(line_no,t,"unsupported","interface subcommand not modelled M1 (incl. PBR/ACL/STP/LAG/OSPF/BGP)")) }
+        if cname==&members[0] { match modelled { Some(r)=>d.classified.push(cl(line_no,t,"modelled",r)),
+            None=>d.classified.push(cl(line_no,t,"unsupported","interface subcommand not modelled (fail-closed)")) } }
+        } // range members
     }
     if d.hostname.is_empty(){d.hostname=id.into();}
     d

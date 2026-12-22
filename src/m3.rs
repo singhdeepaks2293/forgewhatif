@@ -235,7 +235,7 @@ impl Store {
 
 pub fn openapi_m3() -> Value {
     json!({"openapi": "3.0.0",
-      "info": {"title": "ForgeSimulator M3", "version": "0.3.0",
+      "info": {"title": "ForgeSimulator M4", "version": "0.4.0",
                "description": "What-if prediction. No push route, no device session, serve makes no egress."},
       "paths": {
         "/health": {"get": {"summary": "health"}},
@@ -262,7 +262,7 @@ pub fn openapi_m3() -> Value {
 
 pub const GUI_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ForgeSimulator — Simulate (M3)</title><style>
+<title>ForgeSimulator — Simulate (M4)</title><style>
 body{font-family:system-ui,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
 header{padding:12px 20px;background:#1e293b;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
 h1{font-size:18px;margin:0}.badge{background:#b45309;color:#fff;padding:2px 8px;border-radius:8px;font-size:12px}

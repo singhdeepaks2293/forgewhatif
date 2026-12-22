@@ -14,8 +14,12 @@ fn checked(name:&str)->Value{ let imp=import_snapshot(&fixture(name),false).unwr
     assert_eq!(canonical_iface("Et1"),"Ethernet1"); assert_eq!(canonical_iface("Gi0/1"),"GigabitEthernet0/1");
 }
 #[test] fn parse_inheritance_failclosed(){
+    // M4: interface range expanded (inheritance subset); defaults construct stays U
     let d=parse_device("x","ios-xe",Some("17.9".into()),"hostname x\ninterface range Gi0/1-2\n shutdown\n");
-    assert!(d.classified.iter().any(|c|c.class=="unsupported"));
+    assert!(!d.interfaces["GigabitEthernet0/1"].admin_up && !d.interfaces["GigabitEthernet0/2"].admin_up,
+        "range subcommand applies to all members");
+    let d=parse_device("x","ios-xe",Some("17.9".into()),"hostname x\ninterface defaults\n shutdown\n");
+    assert!(d.classified.iter().any(|c|c.class=="unsupported"),"defaults construct U");
     let j=parse_device("b","junos",None,"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24\n");
     assert!(j.interfaces.contains_key("ge-0/0/0"),"M2: Junos parser modelled");
 }
