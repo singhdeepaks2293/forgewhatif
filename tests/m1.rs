@@ -17,7 +17,7 @@ fn checked(name:&str)->Value{ let imp=import_snapshot(&fixture(name),false).unwr
     let d=parse_device("x","ios-xe",Some("17.9".into()),"hostname x\ninterface range Gi0/1-2\n shutdown\n");
     assert!(d.classified.iter().any(|c|c.class=="unsupported"));
     let j=parse_device("b","junos",None,"set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24\n");
-    assert!(j.classified.iter().any(|c|c.reason.contains("named-failing-gap")));
+    assert!(j.interfaces.contains_key("ge-0/0/0"),"M2: Junos parser modelled");
 }
 #[test] fn redaction_field_scoped(){
     let (r,n)=redact_config("router ospf 1\n area 0 authentication message-digest\ninterface Ethernet1\n ip ospf message-digest-key 7 md5 s3cr3tvalue\nusername admin password 5 $1$hashvalue\nsnmp-server community publicstring RO\n");

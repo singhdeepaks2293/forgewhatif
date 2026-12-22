@@ -32,6 +32,16 @@ fn main(){
             let rrt=args.iter().position(|a|a=="--run-reference-time").and_then(|i|args.get(i+1)).and_then(|s|s.parse::<i64>().ok());
             println!("{}",serde_json::to_string_pretty(&check_snapshot(&imp["snapshot"],rrt)).unwrap());
         }
+        Some("simulate")=>{
+            let v=read_json(&args[2]);
+            let req=if args.get(3).map(|a|a=="--preset").unwrap_or(false){
+                json!({"preset":args.get(4),"lab_verified_scope":args.iter().any(|a|a=="--lab-scope")})
+            } else { read_json(&args[3]) };
+            let imp=import_snapshot(&v,false).unwrap_or_else(|e|{eprintln!("{}",e);std::process::exit(1)});
+            let out=m2::simulate(&imp["snapshot"],&req);
+            println!("{}",serde_json::to_string_pretty(&out).unwrap());
+            if out["status"]=="rejected"{ std::process::exit(1); }
+        }
         Some("profile")=>{
             println!("{}",serde_json::to_string_pretty(&json!({"capability_matrix":capability_matrix(),
                 "profile_cells":profile_cells(),"known_inert_allowlist":known_inert_allowlist(),
@@ -42,7 +52,7 @@ fn main(){
             let port:u16=args.iter().position(|a|a=="--port").and_then(|i|args.get(i+1)).and_then(|s|s.parse().ok()).unwrap_or(8645);
             serve(port,no_ui);
         }
-        _=>{eprintln!("ForgeSimulator M1 (local only, no push, no device session)\nusage:\n  forgesimulator import <snapshot.json> [--strict] [--store dir]\n  forgesimulator check <snapshot.json> [--run-reference-time <unix>]\n  forgesimulator profile\n  forgesimulator serve [--no-ui] [--port 8645]");
+        _=>{eprintln!("ForgeSimulator M2 (local only, no push, no device session)\nusage:\n  forgesimulator import <snapshot.json> [--strict] [--store dir]\n  forgesimulator check <snapshot.json> [--run-reference-time <unix>]\n  forgesimulator simulate <snapshot.json> <request.json>|--preset <name> [--lab-scope]\n  forgesimulator profile\n  forgesimulator serve [--no-ui] [--port 8645]");
             std::process::exit(2);}
     }
 }
@@ -73,6 +83,14 @@ fn route(first:&str,body:&str,no_ui:bool)->(&'static str,&'static str,String){
         ("GET","/health")=>("200 OK","application/json",json!({"status":"ok","engine":ENGINE_VERSION,"no_ui":no_ui}).to_string()),
         ("GET","/openapi.json")=>("200 OK","application/json",openapi().to_string()),
         ("GET","/api/v1/profile")=>("200 OK","application/json",json!({"capability_matrix":capability_matrix(),"profile_cells":profile_cells()}).to_string()),
+        ("POST","/api/v1/simulate")=>{
+            let v:Value=match serde_json::from_str(body){Ok(v)=>v,Err(e)=>return ("400 Bad Request","application/json",json!({"error":e.to_string()}).to_string())};
+            let snap=v.get("snapshot").cloned().unwrap_or(v.clone());
+            match import_snapshot(&snap,false){
+                Ok(r)=>{let out=m2::simulate(&r["snapshot"],&v);
+                    (if out["status"]=="rejected"{"400 Bad Request"}else{"200 OK"},"application/json",out.to_string())}
+                Err(e)=>("400 Bad Request","application/json",json!({"error":e,"status":"rejected"}).to_string())}
+        }
         ("POST","/api/v1/check")|("POST","/api/v1/import")=>{
             let v:Value=match serde_json::from_str(body){Ok(v)=>v,Err(e)=>return ("400 Bad Request","application/json",json!({"error":e.to_string()}).to_string())};
             match import_snapshot(&v,false){
@@ -80,7 +98,7 @@ fn route(first:&str,body:&str,no_ui:bool)->(&'static str,&'static str,String){
                     ("200 OK","application/json",out.to_string())}
                 Err(e)=>("400 Bad Request","application/json",json!({"error":e,"status":"rejected"}).to_string())}
         }
-        ("GET","/") if !no_ui=>("200 OK","text/html","<!doctype html><title>ForgeSimulator M1</title><h1>ForgeSimulator M1</h1><p>Parser + model + baseline self-check. Fixture EOS/IOS-XE. Unknown is never Safe. No push. No device session.</p><p><a href=/api/v1/profile>Capability matrix + evidence cells</a> · <a href=/openapi.json>OpenAPI</a> · <a href=/health>Health</a></p><p>Simulation calculation is M2; GUI Simulate tab is M3.</p>".into()),
+        ("GET","/") if !no_ui=>("200 OK","text/html","<!doctype html><title>ForgeSimulator M2</title><h1>ForgeSimulator M2</h1><p>Calculation + five presets, four vendors. Fixture. Unknown is never Safe. No push. No device session.</p><p><a href=/api/v1/profile>Capability matrix + evidence cells</a> · <a href=/openapi.json>OpenAPI</a> · <a href=/health>Health</a></p><p>POST /api/v1/simulate; GUI Simulate tab is M3.</p>".into()),
         ("GET","/")=>("404 Not Found","application/json",json!({"error":"no-ui mode"}).to_string()),
         _=>("404 Not Found","application/json",json!({"error":"not found","note":"no push/device route exists"}).to_string()),
     }

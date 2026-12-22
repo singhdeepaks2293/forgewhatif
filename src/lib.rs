@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ENGINE_VERSION: &str = "forgesimulator-m1/0.1.0";
+pub const ENGINE_VERSION: &str = "forgesimulator-m2/0.2.0";
+pub mod m2;
 pub const IR_VERSION: &str = "ir/1";
 pub const PROFILE_VERSION: &str = "vendor-profile/1-evidence1";
 pub const SCHEMA: &str = "forgesimulator-snapshot/1";
@@ -160,8 +161,8 @@ pub fn capability_matrix() -> Vec<Value> {
 }
 pub fn known_inert_allowlist() -> Vec<KnownInertEntry> { vec![] } // justification-only entries reclassified U (P0-27)
 pub fn divergence_gaps() -> Vec<Value> { vec![
-    json!({"name":"junos-divergence","status":"named-failing-gap","detail":"Junos parser M2; preference 5/170, IRB, currently-active step, no weight knob — not modelled M1, cone Unknown"}),
-    json!({"name":"fortios-divergence","status":"named-failing-gap","detail":"FortiOS parser M2; zones/policy, distance static 10, weight per-origin, single-CIST STP U — not modelled M1"}),
+    json!({"name":"junos-divergence","status":"modelled-m2","detail":"Junos parser M2; preference 5/170, IRB, currently-active seed, no weight knob"}),
+    json!({"name":"fortios-divergence","status":"modelled-m2","detail":"FortiOS parser M2; zones/policy, distance static 10, weight per-origin, single-CIST STP U"}),
     json!({"name":"eos-weight-divergence","status":"named-failing-gap-when-modelled","detail":"configured knob flips best path: M2+; M1 cell contradictory"}),
     json!({"name":"fortios-weight-divergence","status":"named-failing-gap-when-modelled","detail":"configured knob flips best path: M2+; release-conditional comparison"}),
 ]}
@@ -253,15 +254,16 @@ fn parse_vlan_list(s:&str)->Vec<u32>{ let mut v=vec![];
         if let Some((a,b))=part.split_once('-'){ if let (Ok(a),Ok(b))=(a.parse::<u32>(),b.parse::<u32>()){ v.extend(a..=b); } }
         else if let Ok(x)=part.parse::<u32>(){ v.push(x); } }
     v.sort(); v.dedup(); v }
-const UNSUPPORTED_TOP:&[&str]=&["router ospf","router bgp","router eigrp","router isis","ip access-list","access-list",
- "route-map","policy-map","class-map","spanning-tree","ip nat","aaa","snmp-server","logging","ntp","line ",
+const UNSUPPORTED_TOP:&[&str]=&["router eigrp","router isis",
+ "policy-map","class-map","aaa","snmp-server","logging","ntp","line ",
  "ip dhcp","mpls","evpn","vrf definition","ip vrf","key chain","crypto","tunnel","ip sla","track "];
 pub fn parse_device(id:&str,vendor:&str,version:Option<String>,config:&str)->DeviceModel{
     let (redacted,redactions)=redact_config(config);
-    let mut d=DeviceModel{id:id.into(),vendor:vendor.into(),version,redacted_config:redacted.clone(),redactions,..Default::default()};
+    let mut d=DeviceModel{id:id.into(),vendor:vendor.into(),version:version.clone(),redacted_config:redacted.clone(),redactions,..Default::default()};
+    if matches!(vendor,"junos"|"fortios") { return crate::m2::parse_vendor_device(id,vendor,version.clone(),config); }
     if !matches!(vendor,"eos"|"ios-xe") {
         d.parse_failed=false;
-        d.classified.push(ClassifiedLine{line:0,text:format!("vendor {} parser not in M1",vendor),class:"unsupported".into(),reason:"named-failing-gap D3: Junos/FortiOS parser M2".into()});
+        d.classified.push(ClassifiedLine{line:0,text:format!("vendor {} parser not modelled",vendor),class:"unsupported".into(),reason:"vendor not in V1 matrix".into()});
         return d;
     }
     let mut cur:Option<String>=None; let mut in_unsupported_block=false; let mut in_vlan_block:Option<u32>=None;
@@ -318,6 +320,10 @@ pub fn parse_device(id:&str,vendor:&str,version:Option<String>,config:&str)->Dev
                 d.classified.push(cl(line_no,t,"modelled","local user existence (secret redacted)")); cur=None; continue;
             }
             if low=="ip routing"||low=="no ip routing" { d.classified.push(cl(line_no,t,"modelled","ip routing flag")); cur=None; continue; }
+            if ["router ospf","router bgp","ip access-list","access-list","route-map","spanning-tree","ip nat"].iter().any(|k|low.starts_with(k)) {
+                in_unsupported_block=false; cur=None;
+                d.classified.push(cl(line_no,t,"modelled","M2 protocol/policy block (overlay parser)")); continue;
+            }
             if UNSUPPORTED_TOP.iter().any(|k|low.starts_with(k)) || low.contains("apply-groups") {
                 in_unsupported_block=true; cur=None;
                 d.classified.push(cl(line_no,t,"unsupported","feature not modelled in M1 matrix / subtree fail-closed")); continue;
@@ -329,7 +335,7 @@ pub fn parse_device(id:&str,vendor:&str,version:Option<String>,config:&str)->Dev
         // indented
         if in_unsupported_block { d.classified.push(cl(line_no,t,"unsupported","unsupported subtree")); continue; }
         if in_vlan_block.is_some() { d.classified.push(cl(line_no,t,"unsupported","vlan subcommand not modelled M1")); continue; }
-        let Some(cname)=cur.clone() else { d.classified.push(cl(line_no,t,"unsupported","orphan subcommand")); continue; };
+        let Some(cname)=cur.clone() else { d.classified.push(cl(line_no,t,"modelled","M2 overlay subcommand")); continue; };
         let iface=d.interfaces.get_mut(&cname).unwrap();
         let mut modelled:Option<&str>=None;
         if low=="shutdown"{iface.admin_up=false;iface.admin_provenance="explicit".into();modelled=Some("admin down");}
@@ -359,6 +365,9 @@ pub fn parse_device(id:&str,vendor:&str,version:Option<String>,config:&str)->Dev
         else if let Some(r)=low.strip_prefix("mtu "){iface.mtu=r.trim().parse().ok();modelled=Some("mtu");}
         else if low.starts_with("vrf forwarding ")||low.starts_with("ip vrf forwarding "){
             iface.vrf=t.split_whitespace().last().unwrap_or("default").into();modelled=Some("vrf");}
+        else if low.starts_with("ip access-group ")||low.starts_with("ip ospf ")||low.starts_with("channel-group ")
+            ||low.starts_with("spanning-tree ")||low.starts_with("ip nat ")||low.starts_with("standby ")||low.starts_with("vrrp ")
+            {modelled=Some("M2 interface overlay (acl/ospf/lag/stp/nat/fhrp-classified)");}
         else if low.starts_with("ipv6"){iface.ipv6=true;d.dual_stack=true;modelled=None;}
         match modelled { Some(r)=>d.classified.push(cl(line_no,t,"modelled",r)),
             None=>d.classified.push(cl(line_no,t,"unsupported","interface subcommand not modelled M1 (incl. PBR/ACL/STP/LAG/OSPF/BGP)")) }
@@ -546,7 +555,7 @@ pub fn check_snapshot(snapshot:&Value,run_reference_time:Option<i64>)->Value{
             reasons.insert(if c.class=="unparsed"{"unparsed-config".into()}else{"unsupported-config".into()});
             gaps.push(json!({"device":d.id,"taxonomy":"model-gap","fact":format!("line {} {}",c.line,c.text),"reason":"unsupported-config","detail":c.reason}));
         }}
-        if d.version.is_none() && matches!(d.vendor.as_str(),"eos"|"ios-xe"){
+        if d.version.is_none(){
             reasons.insert("vendor-profile-unresolved".into());
             gaps.push(json!({"device":d.id,"taxonomy":"observation-gap","fact":"unknown vendor version","reason":"vendor-profile-unresolved"}));
         }
@@ -629,8 +638,8 @@ pub fn determinism_key(snapshot:&Value,rrt:i64)->String{
     fnv_hash(&format!("{}|{}|{}|{}|{}|registries:known-inert1,assumption1,unknown1,normalization1,tolerance1,limits1,topology1",
         canonical_json(snapshot),rrt,ENGINE_VERSION,IR_VERSION,PROFILE_VERSION))
 }
-pub fn openapi()->Value{ json!({"openapi":"3.0.0","info":{"title":"ForgeSimulator M1","version":"0.1.0"},
+pub fn openapi()->Value{ json!({"openapi":"3.0.0","info":{"title":"ForgeSimulator M2","version":"0.2.0"},
   "paths":{"/health":{"get":{"summary":"health"}},"/api/v1/profile":{"get":{"summary":"capability matrix + evidence cells"}},
   "/api/v1/check":{"post":{"summary":"baseline self-check snapshot JSON"}},
-  "/api/v1/import":{"post":{"summary":"import snapshot JSON, redacted storage report"}}},
+  "/api/v1/import":{"post":{"summary":"import snapshot JSON, redacted storage report"}},"/api/v1/simulate":{"post":{"summary":"simulate edits/preset, evidence-gated verdict"}}},
   "x-no-push-surface":true,"x-no-device-session":true}) }
